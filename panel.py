@@ -315,6 +315,13 @@ STRINGS = {
         "blockedHint": "Адреса, чьи пакеты ядро отбросило за последние 6 часов.",
         "noData": "за этот месяц данных ещё нет",
         "youAre": "Вы",
+        "serverLabel": "Сервер устройства",
+        "serverAuto": "Автоматически",
+        "serverHint": "Выбранный сервер с учётом исключений сайтов. Если он недоступен, интернет блокируется. IPv6 блокируется.",
+        "serverMissing": "Сервер недоступен — трафик заблокирован",
+        "serverInvalid": "Выберите доступный сервер из включённой подписки.",
+        "serverMac": "Для закрепления сервера нужен MAC устройства. Подключите устройство к шлюзу и повторите.",
+        "serverBypass": "Сначала выберите «Автоматически», чтобы включить выход мимо VPN.",
         "vpnOff": "мимо VPN",
         "vpnWhat": "Выпустить устройство мимо туннеля. Интернет у него "
                    "остаётся, но идёт напрямую через шлюз. Пакеты помечаются "
@@ -637,6 +644,13 @@ STRINGS = {
         "blockedHint": "Addresses whose packets the kernel dropped in the last 6 hours.",
         "noData": "no data for this month yet",
         "youAre": "You",
+        "serverLabel": "Device server",
+        "serverAuto": "Automatic",
+        "serverHint": "Selected server, subject to site exceptions. If unavailable, internet is blocked. IPv6 is blocked.",
+        "serverMissing": "Server unavailable — traffic blocked",
+        "serverInvalid": "Choose an available server from an enabled subscription.",
+        "serverMac": "Pinning requires the device MAC. Connect the device to the gateway and try again.",
+        "serverBypass": "Select Automatic before enabling VPN bypass.",
         "vpnOff": "no VPN",
         "vpnWhat": "Send the device around the tunnel. It keeps its internet, "
                    "but goes straight out through the gateway instead of the "
@@ -1327,6 +1341,43 @@ def fail_blocked(ip):
 
 # --- nftables ---------------------------------------------------------------
 
+# Hosts a device sent past the tunnel still reaches through it: Rockstar
+# refuses Social Club sign-in and GTA Online from some countries.
+VIA_VPN_HOSTS = ("rockstargames.com", "www.rockstargames.com",
+                 "socialclub.rockstargames.com", "signin.rockstargames.com",
+                 "prod.ros.rockstargames.com", "prod.cloud.rockstargames.com",
+                 "prod.telemetry.ros.rockstargames.com", "gamedownloads.rockstargames.com")
+VIA_VPN_EVERY = 3600
+_via_vpn_ips = set()
+_via_vpn_at = LONG_AGO
+
+
+def via_vpn_resolve(lookup=socket.getaddrinfo, runner=subprocess.run):
+    """nftables cannot match a name, so the gateway resolves them itself.
+
+    shortcut: addresses only accumulate until a restart, and a client whose
+    resolver hands it another CDN edge than the gateway's misses the set; if
+    that bites, resolve with the clients' own DNS server. IPv6 stays past the
+    tunnel.
+    """
+    global _via_vpn_at
+    mono = time.monotonic()
+    if mono - _via_vpn_at < VIA_VPN_EVERY or not int(CFG.get("vpn_mark") or 0):
+        return
+    _via_vpn_at = mono
+    new = set()
+    for host in VIA_VPN_HOSTS:
+        with contextlib.suppress(OSError, UnicodeError):
+            new.update(str(ipaddress.IPv4Address(a[4][0])) for a in
+                       lookup(host, 443, socket.AF_INET, socket.SOCK_STREAM))
+    new -= _via_vpn_ips
+    if new:
+        # The live set first; a rebuild repeats it from memory.
+        runner(["nft", "add", "element", "inet", "gwacl", "via_vpn",
+                "{ " + ", ".join(sorted(new)) + " }"], check=True, capture_output=True)
+        _via_vpn_ips.update(new)
+
+
 def ruleset(devs, bypass=None, vpn_closed=None):
     """The whole table as one string. `bypass` is the moment the gateway stops
     letting everyone through, resolved from the config when it is not given,
@@ -1343,6 +1394,7 @@ def ruleset(devs, bypass=None, vpn_closed=None):
     type filter hook forward priority raw; policy accept;
     iifname "{IFACE}" drop
   }}''' if closed else ""
+    device_pre, device_guard = _device_guard(devs, closed)
     on = [d for d in devs if d.get("on", True)]
     ips = ", ".join(d["ip"] for d in on)
     elems = f"\n    elements = {{ {ips} }}" if ips else ""
@@ -1380,7 +1432,13 @@ def ruleset(devs, bypass=None, vpn_closed=None):
         f"\n    ether saddr {d['mac']} meta mark set 0x{mark:x}"
         if is_mac(d.get("mac")) else
         f"\n    ip saddr {d['ip']} meta mark set 0x{mark:x}"
-        for d in devs if not d.get("vpn", True)) if mark else ""
+        for d in devs if not d.get("vpn", True) and not d.get("server")) if mark else ""
+    # ...except to VIA_VPN_HOSTS, which take the tunnel anyway. Our mark only,
+    # so a mark somebody else stamped is left as it was.
+    if novpn:
+        novpn += f"\n    meta mark 0x{mark:x} ip daddr @via_vpn meta mark set 0x0"
+    via = ", ".join(sorted(_via_vpn_ips))
+    via = f"\n    elements = {{ {via} }}" if via else ""
     # `table` before `delete`, so delete never fails on a first run.
     # priority raw (-300) is ahead of any redirect chains (auto_redirect, in the
     # case of sing-box), otherwise the verdict comes after the interception.
@@ -1419,10 +1477,13 @@ table inet gwacl {{
     type ipv4_addr
     flags dynamic,timeout
     timeout {BLOCK_TTL}s
-  }}{guard}
+  }}
+  set via_vpn {{
+    type ipv4_addr{via}
+  }}{guard}{device_guard}
   chain prerouting {{
     type filter hook prerouting priority raw; policy accept;
-    iifname != "{IFACE}" accept{novpn}
+    iifname != "{IFACE}" accept{device_pre}{novpn}
     meta nfproto != ipv4 accept{up}
     ip saddr @allowed accept
     fib daddr type != unicast accept
@@ -1439,7 +1500,7 @@ table inet gwacl {{
   }}
 }}
 """
-# ponytail: IPv6 is neither counted nor filtered, and a typical gateway has v6
+# ponytail: Unpinned IPv6 is neither counted nor filtered; a typical gateway has v6
 # forwarding off. When it is needed: a second set and rules on ip6 saddr/daddr.
 # It is *marked*, though, and that is not symmetry for its own sake. A device
 # let past the tunnel over v4 while its v6 still went through it read, to every
@@ -1568,6 +1629,11 @@ def flip_all(devs, on, mine=""):
 
 
 def expire(now=None):
+    with _vpn_lock:
+        return _expire_locked(now)
+
+
+def _expire_locked(now=None):
     """Flip back whatever a timer was set on. True if the ruleset changed.
 
     One field per device carries it: `until` is the moment the state it stands
@@ -2341,6 +2407,7 @@ def save_tunnels(rows):
     if len({row["id"] for row in clean}) != len(clean):
         raise ValueError("duplicate tunnel id")
     write_private(TUNNELS, clean)
+    _state["val"] = None
 
 
 def new_tunnel_id(rows):
@@ -2599,6 +2666,34 @@ def sub_labels(tid, secret):
             for out in sub_convert(tid, secret, skip=())]
 
 
+def sub_refresh_skip(tid, old_secret, fresh_secret):
+    """Carry the choice across renamed nodes before falling back to labels."""
+    prefix = sub_prefix(tid)
+    off = {prefix + label for label in _skip_list(old_secret.get("skip"))}
+    remaining, choices, before = off.copy(), {}, {}
+    # A damaged old cache must still be repairable by a refresh.
+    with contextlib.suppress(Exception):
+        before = {out.pop("tag"): out
+                  for out in sub_convert(tid, old_secret, skip=())}
+    after = {out.pop("tag"): out
+             for out in sub_convert(tid, fresh_secret, skip=())}
+    # Match unchanged names first, then the same connection under a new name.
+    # Consume each match so a new namesake cannot inherit its disabled state.
+    for same_name in (True, False):
+        for tag, node in after.items():
+            if tag in choices:
+                continue
+            previous = next((old for old, value in before.items()
+                             if value == node and (not same_name or old == tag)),
+                            None)
+            if previous is not None:
+                choices[tag] = previous in off
+                remaining.discard(previous)
+                del before[previous]
+    return [singbox_sub.label_of(tag, prefix) for tag in after
+            if choices.get(tag, tag in remaining)]
+
+
 def sub_nodes(tid, secret):
     """The node list as the settings page may see it: id, shown name, state.
 
@@ -2624,8 +2719,241 @@ def sub_nodes(tid, secret):
     return nodes
 
 
-def build_singbox(rows, base=None, secrets_map=None):
-    taken, outs, counts = set(), [], {}
+DEVICE_RULE_PREFIX = "gwacl-device-"
+DIRECT_DOMAIN_SET = "gwacl-direct-domains"
+
+
+def server_fingerprint(out):
+    """Connection identity, independent of subscription labels and Xray ports."""
+    connection = {key: value for key, value in out.items() if key != "tag"}
+    return hashlib.sha256(json.dumps(connection, sort_keys=True,
+                                    separators=(",", ":")).encode()).hexdigest()
+
+
+def device_server_options(rows=None):
+    options = []
+    for row in load_tunnels() if rows is None else rows:
+        if row.get("kind") != "subscription" or not row.get("enabled"):
+            continue
+        try:
+            secret = load_subscription_secret(row["id"])
+            names = {node["id"]: node["name"] for node in sub_nodes(row["id"], secret)}
+            for out in sub_convert(row["id"], secret):
+                label = singbox_sub.label_of(out["tag"], sub_prefix(row["id"]))
+                fingerprint = server_fingerprint(out)
+                options.append({"id": row["id"] + ":" + fingerprint,
+                                "profile": row["id"], "node": fingerprint,
+                                "name": names[node_id(label)],
+                                "provider": row["name"]})
+        except Exception:
+            # A damaged profile cannot offer a new assignment. Existing
+            # assignments remain stored and fail closed.
+            continue
+    return options
+
+
+def _device_rule_tag(dev):
+    selection = dev.get("server")
+    identity = ({key: selection.get(key) for key in ("profile", "node")}
+                if isinstance(selection, dict) else None)
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return DEVICE_RULE_PREFIX + str(ipaddress.IPv4Address(dev["ip"])).replace(".", "-") + "-" + digest
+
+
+def _direct_exception_rules(config):
+    """Only the explicitly configured domain-only set can precede device pins.
+
+    No IP bypass: an anti-DDoS address can serve unrelated sites too. Sniff
+    first so TLS SNI, HTTP Host and QUIC domains are available to this rule.
+    """
+    if not any(out.get("type") == "direct" and out.get("tag") == singbox_sub.DIRECT
+               for out in config.get("outbounds", [])):
+        return []
+    item = next((item for item in config.get("route", {}).get("rule_set", [])
+                 if item.get("tag") == DIRECT_DOMAIN_SET), None)
+    if not item or item.get("type") != "inline":
+        return []
+    rules = item.get("rules")
+    if not isinstance(rules, list) or len(rules) != 1:
+        return []
+    if set(rules[0]) != {"domain_suffix"}:
+        return []
+    domains = rules[0]["domain_suffix"]
+    if not isinstance(domains, list) or not domains or not all(
+            isinstance(domain, str) and re.fullmatch(
+                r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", domain) for domain in domains):
+        return []
+    return [{"action": "sniff", "timeout": "300ms"},
+            {"rule_set": [DIRECT_DOMAIN_SET], "action": "route", "outbound": singbox_sub.DIRECT}]
+
+
+def _device_routes(config, devs, targets):
+    """Replace only our named inline rule sets and the rules that refer to them."""
+    route = config.setdefault("route", {})
+    sets = [item for item in route.get("rule_set", [])
+            if not str(item.get("tag", "")).startswith(DEVICE_RULE_PREFIX)]
+    def ours(rule):
+        refs = rule.get("rule_set", [])
+        refs = [refs] if isinstance(refs, str) else refs
+        return any(str(ref).startswith(DEVICE_RULE_PREFIX) or ref == DIRECT_DOMAIN_SET
+                   for ref in refs)
+    rules = [rule for rule in route.get("rules", []) if not ours(rule)]
+    exceptions = _direct_exception_rules(config)
+    if exceptions:
+        rules = [rule for rule in rules if rule != exceptions[0]]
+    pinned = []
+    for dev in devs:
+        selection = dev.get("server")
+        if not selection:
+            continue
+        ip = str(ipaddress.IPv4Address(dev["ip"]))
+        tag = _device_rule_tag(dev)
+        sets.append({"type": "inline", "tag": tag,
+                     "rules": [{"source_ip_cidr": [ip + "/32"]}]})
+        target = (targets.get((selection.get("profile"), selection.get("node")))
+                  if isinstance(selection, dict) else None)
+        pinned.append(dict(rule_set=[tag], action="route", outbound=target)
+                      if target else dict(rule_set=[tag], action="reject"))
+    if sets:
+        route["rule_set"] = sets
+    else:
+        route.pop("rule_set", None)
+    if exceptions or pinned or rules:
+        route["rules"] = exceptions + pinned + rules
+    else:
+        route.pop("rules", None)
+    # Forwarding protection needs a deterministic interface name, even when
+    # sing-box has stopped and removed its own routing/firewall rules.
+    if pinned:
+        inbounds = config.get("inbounds", [])
+        taken = {inbound.get("interface_name") for inbound in inbounds
+                 if inbound.get("interface_name")}
+        for inbound in inbounds:
+            if inbound.get("type") != "tun" or inbound.get("interface_name"):
+                continue
+            name, suffix = "gwacl-tun", 1
+            while name in taken:
+                suffix += 1
+                name = f"gwacl-tun-{suffix}"
+            inbound["interface_name"] = name
+            taken.add(name)
+    return config
+
+
+def _device_guard(devs, closed=False):
+    pinned = [dev for dev in devs if dev.get("server")]
+    if not pinned:
+        return "", ""
+    interfaces, ready = [], set()
+    with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, KeyError):
+        with open(SINGBOX_CONFIG) as f:
+            config = json.load(f)
+        interfaces = [inbound["interface_name"] for inbound in config.get("inbounds", [])
+                      if inbound.get("type") == "tun" and re.fullmatch(
+                          r"[a-zA-Z0-9_.-]{1,15}", str(inbound.get("interface_name", "")))]
+        route = config.get("route", {})
+        sets = {item["tag"]: item.get("rules") for item in route.get("rule_set", [])}
+        enabled = {row["id"] for row in load_tunnels()
+                   if row.get("kind") == "subscription" and row.get("enabled")}
+        outbounds = {out.get("tag") for out in config.get("outbounds", [])}
+        # Only leading owned terminal routes can prove an assignment. A
+        # stale candidate from an interrupted commit must not unlock its TUN.
+        route_rules = route.get("rules", [])
+        exceptions = _direct_exception_rules(config)
+        if exceptions and route_rules[:len(exceptions)] == exceptions:
+            route_rules = route_rules[len(exceptions):]
+        for rule in route_rules:
+            refs = rule.get("rule_set", [])
+            refs = [refs] if isinstance(refs, str) else refs
+            if not refs or not all(str(ref).startswith(DEVICE_RULE_PREFIX) for ref in refs):
+                break
+            if rule.get("action") != "route":
+                continue
+            for dev in pinned:
+                selection = dev.get("server")
+                if not isinstance(selection, dict) or selection.get("profile") not in enabled:
+                    continue
+                tag = _device_rule_tag(dev)
+                outbound = rule.get("outbound", "")
+                if (tag in refs and outbound in outbounds
+                        and str(outbound).startswith(sub_prefix(selection["profile"]))
+                        and sets.get(tag) == [{"source_ip_cidr": [dev["ip"] + "/32"]}]):
+                    ready.add(tag)
+    pre, forward = [], []
+    for dev in pinned:
+        ip = str(ipaddress.IPv4Address(dev["ip"]))
+        mac = dev.get("mac")
+        if is_mac(mac):
+            pre.extend([f"ether saddr {mac} meta nfproto ipv6 fib daddr type != local drop",
+                        f"ether saddr {mac} ip saddr != {ip} fib daddr type != local drop"])
+        permitted = _device_rule_tag(dev) in ready and not closed
+        if not permitted:
+            pre.append(f"ip saddr {ip} fib daddr type != local drop")
+        if interfaces and permitted:
+            names = ", ".join('"' + name + '"' for name in interfaces)
+            forward.append(f"ip saddr {ip} oifname {{ {names} }} accept")
+        forward.append(f"ip saddr {ip} drop")
+        if is_mac(mac):
+            forward.append(f"ether saddr {mac} drop")
+    return ("".join("\n    " + rule for rule in pre),
+            '\n  chain device_guard {\n'
+            '    type filter hook forward priority raw; policy accept;\n'
+            f'    iifname != "{IFACE}" accept\n    ' +
+            "\n    ".join(forward) + "\n  }")
+
+
+def select_device_server(device, value):
+    if value == "":
+        device.pop("server", None)
+        return
+    if not isinstance(value, str):
+        raise ValueError(T["serverInvalid"])
+    option = next((option for option in device_server_options()
+                   if option["id"] == value), None)
+    if option is None:
+        raise ValueError(T["serverInvalid"])
+    mac = device.get("mac")
+    if not is_mac(mac):
+        mac = lan_names().get(device["ip"], ["", ""])[1]
+    if not is_mac(mac):
+        raise ValueError(T["serverMac"])
+    device["mac"] = mac
+    device["server"] = {key: option[key] for key in ("profile", "node", "name")}
+    device["vpn"] = True
+
+
+def commit_devices(old, new, runner=None, applier=None):
+    """Commit route-affecting edits with the backend, never ahead of it.
+
+    Caller holds _vpn_lock, also used by the DHCP tracker and device API.
+    Renaming, timers and ordinary allowlist edits retain their cheap path.
+    """
+    def assignments(devs):
+        return [(dev["ip"], dev.get("mac"), dev["server"])
+                for dev in devs if dev.get("server")]
+    changed = assignments(old) != assignments(new)
+    if changed and not devices_ok():
+        raise ValueError(T["devsBroken"])
+    rows = load_tunnels() if changed else []
+    backend = active_backend(rows) if changed else None
+    if backend and backend["kind"] == "singbox":
+        snapshot = _file_snapshot(DEVICES)
+        switch_backend(rows, rows, runner, applier, devices=new,
+                       before_commit=lambda: save(new),
+                       on_rollback=lambda: _restore_file(DEVICES, snapshot))
+        return
+    save(new)
+    try:
+        if ruleset(old) != ruleset(new):
+            (applier or apply)(new)
+    except Exception:
+        save(old)
+        (applier or apply)(old)
+        raise
+
+
+def build_singbox(rows, base=None, secrets_map=None, devices=None):
+    taken, outs, counts, targets = set(), [], {}, {}
     getter = (load_subscription_secret if secrets_map is None else
               (secrets_map if callable(secrets_map) else secrets_map.__getitem__))
     for row in rows:
@@ -2643,6 +2971,8 @@ def build_singbox(rows, base=None, secrets_map=None):
             raise VpnError("validation-failed")
         counts[tid] = len(one)
         outs.extend(one)
+        for out in one:
+            targets[(tid, server_fingerprint(out))] = out["tag"]
     if not outs:
         raise VpnError("validation-failed")
     try:
@@ -2651,9 +2981,10 @@ def build_singbox(rows, base=None, secrets_map=None):
                 base = json.load(f)
         outs, xray = _for_xray(
             outs, base if base is not None else singbox_sub.fresh([], IFACE))
-        if base is None:
-            return singbox_sub.fresh(outs, IFACE), counts, xray
-        return singbox_sub.merge(base, outs), counts, xray
+        config = (singbox_sub.fresh(outs, IFACE) if base is None else
+                  singbox_sub.merge(base, outs))
+        return _device_routes(config, load() if devices is None else devices,
+                              targets), counts, xray
     except (OSError, ValueError, TypeError):
         raise VpnError("validation-failed") from None
 
@@ -2881,12 +3212,12 @@ def _check_candidate(config, runner=None, xray=None):
     return text, xray_text
 
 
-def _prepare_backend(rows, runner=None, secrets_map=None):
+def _prepare_backend(rows, runner=None, secrets_map=None, devices=None):
     backend = active_backend(rows)
     if backend is None:
         return None
     if backend["kind"] == "singbox":
-        config, counts, xray = build_singbox(rows, secrets_map=secrets_map)
+        config, counts, xray = build_singbox(rows, secrets_map=secrets_map, devices=devices)
         for row in rows:
             if row["id"] in counts:
                 row["nodes"], row["error"] = counts[row["id"]], ""
@@ -3116,11 +3447,11 @@ def _set_vpn_mark(mark):
 
 
 def switch_backend(old_rows, new_rows, runner=None, applier=None,
-                   secrets_map=None, before_commit=None, on_rollback=None):
+                   secrets_map=None, before_commit=None, on_rollback=None, devices=None):
     old_rows = [dict(row) for row in old_rows]
     new_rows = [dict(row) for row in new_rows]
     old_backend = active_backend(old_rows)
-    new_backend = _prepare_backend(new_rows, runner, secrets_map)
+    new_backend = _prepare_backend(new_rows, runner, secrets_map, devices)
     if _unmanaged_tunnel(old_backend, runner):
         raise VpnError("conflict")
     same_backend = bool(old_backend and new_backend
@@ -3271,13 +3602,7 @@ def vpn_refresh(tid, runner=None, applier=None, fetcher=None, now=None):
             url, exclude = check_subscription(old_secret.get("url"),
                                               old_secret.get("exclude"))
             fresh_secret = {"url": url, "exclude": exclude, "body": content}
-            # The by-hand selection survives a refresh, which is the point of
-            # keying it on the label rather than on a position in the list. But
-            # only the part of it the provider still lists survives: a name that
-            # has gone would otherwise sit in the file for good.
-            offered = set(sub_labels(target["id"], fresh_secret))
-            skip = [label for label in _skip_list(old_secret.get("skip"))
-                    if label in offered]
+            skip = sub_refresh_skip(target["id"], old_secret, fresh_secret)
             outs = sub_convert(target["id"], fresh_secret, skip=skip)
         except Exception:
             raise VpnError("validation-failed") from None
@@ -3477,6 +3802,30 @@ def _singbox_is_ours():
         return False
 
 
+def _reconcile_device_routes(rows, backend, runner=None, applier=None):
+    if backend["kind"] != "singbox":
+        return rows
+    pinned = any(dev.get("server") for dev in load())
+    if pinned:
+        # A healthy process can still be running the other side of a crash:
+        # Xray SOCKS ports depend on node order. Rebuild AND restart both
+        # configs on startup; comparing just the files cannot verify runtime.
+        return switch_backend(rows, rows, runner, applier)
+    try:
+        with open(SINGBOX_CONFIG) as f:
+            current = json.load(f)
+        owned = any(str(item.get("tag", "")).startswith(DEVICE_RULE_PREFIX)
+                    for item in current.get("route", {}).get("rule_set", []))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return rows
+    if not owned:
+        return rows
+    candidate, _, _ = build_singbox(rows, base=current)
+    if candidate != current:
+        return switch_backend(rows, rows, runner, applier)
+    return rows
+
+
 def reconcile_tunnels(runner=None, applier=None):
     """Reconcile disk and managed runtime without making HTTP depend on it."""
     with _vpn_lock:
@@ -3531,6 +3880,8 @@ def reconcile_tunnels(runner=None, applier=None):
                 backend = prepared
             else:
                 rows = _adopt_xray(rows, backend, runner, applier) or rows
+            if not legacy:
+                rows = _reconcile_device_routes(rows, backend, runner, applier)
             _set_vpn_mark(backend_mark(backend, runner, BACKEND_WAIT))
             if not legacy:
                 for row in rows:
@@ -4030,6 +4381,8 @@ def vpn_nodes(tid, ids, runner=None, applier=None):
             raise VpnError("validation-failed")
         wanted = {i for i in ids if isinstance(i, str)}
         labels = sub_labels(tid, old_secret)
+        if wanted - {node_id(label) for label in labels}:
+            raise VpnError("validation-failed")
         skip = [label for label in labels if node_id(label) in wanted]
         # A subscription with nothing left in it is not a subscription; the
         # way to have none of it is to disable or delete the profile.
@@ -4696,6 +5049,11 @@ def clashes(devs, names):
 
 
 def track_macs():
+    with _vpn_lock:
+        return _track_macs_locked()
+
+
+def _track_macs_locked():
     """Follow a device that DHCP has moved to another address.
 
     Everything here hangs off the address: the rule, the two counters, the day
@@ -4725,7 +5083,8 @@ def track_macs():
         if mac and lan_client(ip):
             at.setdefault(mac, []).append(ip)
     lease = lease_macs()
-    devs = load()
+    previous = load()
+    devs = [dict(device) for device in previous]
     stamp = _devs_stamp()
     taken = {d["ip"] for d in devs}
     moves, learned = [], False
@@ -4759,12 +5118,10 @@ def track_macs():
         # poll() reads the counters against whatever load() says, and the next
         # one will be reading them against the new address.
         poll(force=True)
-        for old, new in moves:
-            rekey(old, new)
     devs.sort(key=lambda d: ipaddress.ip_address(d["ip"]))
-    save(devs)
-    if moves:
-        apply(devs)
+    commit_devices(previous, devs)
+    for old, new in moves:
+        rekey(old, new)
     return bool(moves)
 
 
@@ -4858,6 +5215,7 @@ def build_state(month=None):
         # No mark means no way to send anyone past the tunnel, and then the
         # button that offers it does nothing, so it is not drawn at all.
         "vpnable": bool(int(CFG.get("vpn_mark") or 0)),
+        "servers": device_server_options(),
         # Everything the system knows of on this network and the list does not.
         # The add form offers them rather than asking anyone to remember one.
         "lan": [[ip, names[ip][0]] for ip in sorted(names)
@@ -5794,9 +6152,39 @@ const spark = ser => {
     + `<span>${n(T.sparkPeak, fmt(max))}</span></div></div>`;
 };
 
+const pendingServers = new Map();
+const changeDeviceServer = async (ip, value) => {
+  if (pendingServers.has(ip)) return;
+  pendingServers.set(ip, value);
+  draw();
+  try { await post({ip, server:value}); }
+  catch (e) { alert(T.vpnErrStart); }
+  finally {
+    pendingServers.delete(ip);
+    await load();
+  }
+};
+const deviceServer = x => {
+  const options = S.servers || [], pending = pendingServers.has(x.ip);
+  if (!options.length && !x.server && !pending) return '';
+  const selected = pending ? pendingServers.get(x.ip)
+    : x.server ? x.server.profile + ':' + x.server.node : '';
+  const missing = selected && !options.some(o => o.id === selected);
+  return `<label title="${esc(T.serverHint)}">${T.serverLabel} `
+    + `<select class=field aria-label="${esc(T.serverLabel)}"${pending ? ' disabled aria-busy="true"' : ''} `
+    + `onchange="changeDeviceServer('${esc(x.ip)}',this.value)">`
+    + `<option value="">${T.serverAuto}</option>`
+    + (missing ? `<option value="${esc(selected)}" selected disabled>${esc(x.server && x.server.name || T.serverLabel)} — ${T.serverMissing}</option>` : '')
+    + options.map(o => `<option value="${esc(o.id)}"${o.id === selected ? ' selected' : ''}>${esc(o.provider + ' · ' + o.name)}</option>`).join('')
+    + `</select></label>`
+    + (pending ? `<span class=sec role=status>${T.vpnBusy}</span>`
+      : x.server ? `<span class=sec>${T.serverHint}</span>` : '');
+};
+
 const devDetail = x => `<div class=ddet>`
   + spark(x.series)
   + `<div class=dacts>`
+  + deviceServer(x)
   + (x.until > S.now
       ? `<button class=btn title="${esc(T.tmCancel)}" `
         + `onclick="post({ip:'${esc(x.ip)}',for:0})">${left(x.until - S.now)} ×</button>`
@@ -5807,7 +6195,7 @@ const devDetail = x => `<div class=ddet>`
         + `</select>`)
   // vpnOff — это «мимо VPN»: у переключателя подпись называет состояние, в
   // которое он включён, а не действие, как называла его кнопка.
-  + (S.vpnable ? `<label class=vpn title="${esc(T.vpnWhat)}">${T.vpnOff}`
+  + (S.vpnable && !x.server ? `<label class=vpn title="${esc(T.vpnWhat)}">${T.vpnOff}`
       + `<input class=sw type=checkbox${x.vpn ? '' : ' checked'} `
       + `onchange="changeDevice('${esc(x.ip)}','vpn',!this.checked,${x.vpn})"></label>` : '')
   + `<button class=btn onclick="pickDev('${esc(x.ip)}')">${T.showInChart}</button>`
@@ -6092,7 +6480,9 @@ const renderVpn = () => {
       if (ok && openNodes === p.id) loadNodes(p.id, true);
     })));
     if (p.kind === 'subscription') {
-      acts.append(vpnButton(T.vpnRefresh, () => vpnCall('refresh', {id:p.id})));
+      acts.append(vpnButton(T.vpnRefresh, () => vpnCall('refresh', {id:p.id}).then(ok => {
+        if (ok && openNodes === p.id) loadNodes(p.id);
+      })));
       acts.append(vpnButton(openNodes === p.id ? T.vpnHideNodes : T.vpnPickNodes,
         () => toggleNodes(p.id)));
       const freq = vpnNode('label', 'vfreq sec', T.vpnAuto);
@@ -6466,10 +6856,18 @@ const stale = bad => {
   renderBanners();            // связь может пропасть до первого S — баннер не ждёт draw()
   if (!bad) okAt = new Date();
 };
-const load = m => fetch('/api?month=' + (month = m || month || ''))
-  .then(r => r.status === 401 ? location.reload()
-    : r.json().then(s => { csrf = s.csrf || csrf; S = s; draw(); }))
-  .then(() => stale(0), () => stale(1));
+let loadSequence = 0;
+const load = m => {
+  const sequence = ++loadSequence;
+  return fetch('/api?month=' + (month = m || month || ''))
+    .then(r => r.status === 401 ? location.reload()
+      : r.json().then(s => {
+        if (sequence !== loadSequence) return;
+        csrf = s.csrf || csrf; S = s; draw();
+      }))
+    .then(() => { if (sequence === loadSequence) stale(0); },
+          () => { if (sequence === loadSequence) stale(1); });
+};
 const post = body => {
   hideUndo();
   return mutate('/api', 'POST', body)
@@ -6789,15 +7187,17 @@ class H(BaseHTTPRequestHandler):
             self._send(e.status, str(e), "text/plain")
 
     def _api(self, raw):
+        with _vpn_lock:
+            self._api_locked(raw)
+
+    def _api_locked(self, raw):
         try:
             body = self._json_body(raw)
-            devs = load()
-            before = ruleset(devs)
+            old = load()
+            devs = [dict(device) for device in old]
             if "all" in body:
                 flip_all(devs, bool(body["all"]), str(body.get("except") or ""))
-                save(devs)
-                if ruleset(devs) != before:
-                    apply(devs)
+                commit_devices(old, devs)
                 self._send(200, "ok", "text/plain")
                 return
             ip = validate(body.get("ip", ""))
@@ -6810,17 +7210,21 @@ class H(BaseHTTPRequestHandler):
                 cur["name"] = str(body.get("name") or "").strip()[:40]
             if "on" in body:
                 cur["on"] = bool(body["on"])
+            if "server" in body:
+                select_device_server(cur, body["server"])
             if "vpn" in body:
+                if not bool(body["vpn"]) and cur.get("server"):
+                    raise ValueError(T["serverBypass"])
                 cur["vpn"] = bool(body["vpn"])
             mins = check_minutes(body["for"]) if "for" in body else None
             if mins is not None:
                 cur["until"] = int(time.time()) + mins * 60 if mins else 0
             elif "on" in body:
                 cur["until"] = 0
-            save(devs)
-            if ruleset(devs) != before:
-                apply(devs)
+            commit_devices(old, devs)
             self._send(200, "ok", "text/plain")
+        except VpnError:
+            self._send(409, T["vpnErrStart"], "text/plain")
         except (ValueError, TypeError, AttributeError) as e:
             self._send(400, str(e), "text/plain")
 
@@ -6906,6 +7310,10 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_DELETE(self):
+        with _vpn_lock:
+            self._delete_locked()
+
+    def _delete_locked(self):
         path = urlparse(self.path).path
         if path not in ("/api", "/vpn"):
             self._send(404, "not found", "text/plain")
@@ -6938,8 +7346,11 @@ class H(BaseHTTPRequestHandler):
         if len(devs) == len(old):
             self._send(404, "not found", "text/plain")
             return
-        save(devs)
-        apply(devs)
+        try:
+            commit_devices(old, devs)
+        except VpnError:
+            self._send(409, T["vpnErrStart"], "text/plain")
+            return
         self._send(200, "ok", "text/plain")
 
     def do_PUT(self):
@@ -6978,6 +7389,7 @@ def tick():
         expire()        # a timer that has run out
         track_macs()    # a device DHCP has moved to another address
         vpn_poll()      # a managed tunnel that vanished closes forwarded traffic
+        via_vpn_resolve()  # Rockstar's addresses, for devices past the tunnel
         vpn_auto_refresh()
         check_update()
         # A minute of slack so two ticks cannot leave a gap between windows.
@@ -7001,8 +7413,10 @@ def poller():
 
 
 def selftest():
+    global TRAFFIC, TODAY, nft_table, load, _hist, _flushed, _dirty
     global CONFIG, TUNNELS, TUNNEL_DIR, LEGACY_SUB_URL, LEGACY_SUB_EXCLUDE
     global SINGBOX_CONFIG
+    global DEVICES, apply, lan_names, lease_macs, _devs_stamp
     global save_tunnels
     global _set_vpn_mark
     global _vpn_closed
@@ -7471,6 +7885,66 @@ PersistentKeepalive = 25
             assert next(o for o in refreshed["outbounds"]
                         if o["tag"].startswith("sub-t000000000002-")) == before_b
 
+            # Each device must terminate at its own node, before the common
+            # urltest, DNS hijack and hand-written routes can take it elsewhere.
+            identity = server_fingerprint(before_b)
+            assert identity == server_fingerprint(dict(before_b, tag="renamed"))
+            assert identity != server_fingerprint(dict(before_b, server="elsewhere.example"))
+            pinned = [{"ip": "192.168.1.51", "mac": "aa:bb:cc:dd:ee:01",
+                       "server": {"profile": rows[1]["id"], "node": identity,
+                                  "name": "same"}},
+                      {"ip": "192.168.1.52", "mac": "aa:bb:cc:dd:ee:02",
+                       "server": {"profile": rows[0]["id"],
+                                  "node": "0" * 64, "name": "missing"}}]
+            routed, _, _ = build_singbox(rows, base_cfg, devices=pinned)
+            assert routed["route"]["rules"][0]["outbound"] == before_b["tag"]
+            assert routed["route"]["rules"][1]["action"] == "reject"
+            # Explicit site exceptions must precede pins, after sniffing;
+            # all remaining destinations still terminate at the pinned node.
+            site_base = json.loads(json.dumps(base_cfg))
+            site_base["route"]["rule_set"] = [{"type": "inline",
+                "tag": "gwacl-direct-domains", "rules": [
+                    {"domain_suffix": ["ggsel.net", "ggsel.com"]}]}]
+            site_base["route"]["rules"] = [{"action": "sniff", "timeout": "300ms"}]
+            sites, _, _ = build_singbox(rows, site_base, devices=pinned)
+            assert sites["route"]["rules"][:2] == [
+                {"action": "sniff", "timeout": "300ms"},
+                {"rule_set": ["gwacl-direct-domains"], "action": "route", "outbound": "direct"}]
+            assert sites["route"]["rules"][2]["outbound"] == before_b["tag"]
+            assert sites["route"]["rules"][3]["action"] == "reject"
+            assert build_singbox(rows, sites, devices=pinned)[0] == sites
+            original_a = sub_convert(rows[0]["id"], load_subscription_secret(rows[0]["id"]))[0]
+            two_devices = [pinned[0], dict(pinned[1], server={
+                "profile": rows[0]["id"], "node": server_fingerprint(original_a), "name": "same"})]
+            two_routes, _, _ = build_singbox(rows, base_cfg, devices=two_devices)
+            assert [rule["outbound"] for rule in two_routes["route"]["rules"]] == [
+                before_b["tag"], original_a["tag"]]
+            assert next(out for out in two_routes["outbounds"] if out["tag"] == "proxy")["outbounds"] == group["outbounds"]
+            assert routed["route"]["rule_set"][0]["rules"] == [
+                {"source_ip_cidr": ["192.168.1.51/32"]}]
+            rerouted, _, _ = build_singbox(rows, routed, devices=pinned[:1])
+            assert len(rerouted["route"]["rules"]) == 1
+            assert len(rerouted["route"]["rule_set"]) == 1
+            automatic, _, _ = build_singbox(rows, routed, devices=[])
+            assert automatic["route"] == base_cfg["route"]
+            disabled, _, _ = build_singbox(rows[:1], routed, devices=pinned[:1])
+            assert disabled["route"]["rules"][0]["action"] == "reject"
+            guarded = ruleset(pinned)
+            assert "chain device_guard" in guarded
+            assert "ip saddr 192.168.1.51 drop" in guarded
+            assert "ether saddr aa:bb:cc:dd:ee:01 meta nfproto ipv6" in guarded
+            assert "ether saddr aa:bb:cc:dd:ee:01 ip saddr != 192.168.1.51" in guarded
+            assert "chain device_guard" not in ruleset([])
+            write_private(SINGBOX_CONFIG, [])
+            assert "ip saddr 192.168.1.51 drop" in ruleset(pinned)
+            os.unlink(SINGBOX_CONFIG)
+            unnamed = dict(base_cfg, inbounds=[
+                {"type": "tun", "interface_name": ""},
+                {"type": "tun"}, {"type": "tun", "interface_name": "gwacl-tun"}])
+            named, _, _ = build_singbox(rows, unnamed, devices=pinned)
+            names = [inbound["interface_name"] for inbound in named["inbounds"]]
+            assert all(names) and len(set(names)) == 3, "pinned TUN names must be explicit and unique"
+
             assert active_backend(rows) == {
                 "kind": "singbox", "ids": ["t000000000001", "t000000000002"]}
             quick_row = {"id": "t000000000003", "name": "$(touch /tmp/x)",
@@ -7511,6 +7985,13 @@ PersistentKeepalive = 25
             assert counts == {row["id"]: 2}, "Xray carries xhttp too"
             subs = [o for o in built["outbounds"] if o["tag"].startswith("sub-")]
             assert [o["type"] for o in subs] == ["socks", "socks"], subs
+            original = sub_convert(row["id"], load_subscription_secret(row["id"]))[0]
+            xpin = [{"ip": "192.168.1.51", "mac": "aa:bb:cc:dd:ee:01",
+                     "server": {"profile": row["id"], "node": server_fingerprint(original),
+                                "name": "A"}}]
+            pinned_xray, _, xconfig = build_singbox([row], {"outbounds": []}, devices=xpin)
+            assert pinned_xray["route"]["rules"][0]["outbound"] == subs[0]["tag"]
+            assert xconfig == xray, "pinning cannot alter Xray's node settings"
             assert [o["tag"] for o in xray["outbounds"][:2]] == \
                 [o["tag"] for o in subs], "Xray serves each node under its own tag"
             assert "mark" not in xray["outbounds"][0]["streamSettings"]["sockopt"], \
@@ -7670,6 +8151,167 @@ PersistentKeepalive = 25
     # of the real window would be dead time, and a failure that is meant to
     # stay a failure would be retried into a pass.
     BACKEND_WAIT = 0
+
+    # Assignments are committed only with a working candidate; failed starts
+    # put both the device file and the old config back.
+    with tempfile.TemporaryDirectory() as td:
+        keep_pin = CONFIG, TUNNELS, TUNNEL_DIR, SINGBOX_CONFIG, DEVICES
+        mark_pin, closed_pin = CFG.get("vpn_mark"), _vpn_closed
+        CONFIG, TUNNELS, TUNNEL_DIR, SINGBOX_CONFIG, DEVICES = [
+            os.path.join(td, name) for name in
+            ("config.json", "tunnels.json", "tunnels", "singbox.json", "devices.json")]
+        try:
+            fake = FakeVpn()
+            gate = lambda devs: None
+            write_private(CONFIG, dict(DEFAULTS, vpn_mark=0, bypass=0))
+            save_tunnels([])
+            save([])
+            uid = "5eb99d66-0000-0000-0000-000000000000"
+            body = (f"vless://{uid}@a.example:443?security=tls#A\n"
+                    f"vless://{uid}@b.example:443?security=tls#B")
+            sub = vpn_add({"kind": "subscription", "name": "Provider",
+                           "url": "https://provider.example/token"},
+                          fetcher=lambda url: body)
+            vpn_enable(sub["id"], runner=fake, applier=gate)
+            options = device_server_options()
+            assert len(options) == 2
+            for invalid in (None, {}, "forged", options[0]["id"] + "0"):
+                untouched = {"ip": "192.168.1.51", "mac": "aa:bb:cc:dd:ee:01"}
+                try:
+                    select_device_server(untouched, invalid)
+                    raise AssertionError("invalid server assignment accepted")
+                except ValueError:
+                    assert not untouched.get("server")
+            keep_names = lan_names
+            lan_names = lambda: {}
+            try:
+                try:
+                    select_device_server({"ip": "192.168.1.51"}, options[0]["id"])
+                    raise AssertionError("assignment without a MAC accepted")
+                except ValueError as error:
+                    assert str(error) == T["serverMac"]
+            finally:
+                lan_names = keep_names
+            assert "a.example" not in json.dumps(options) and "token" not in json.dumps(options)
+            plain = [{"ip": "192.168.1.51", "mac": "aa:bb:cc:dd:ee:01", "on": True}]
+            save(plain)
+            chosen = [dict(plain[0])]
+            select_device_server(chosen[0], options[0]["id"])
+            assert chosen[0]["vpn"] and chosen[0]["server"]["node"] == options[0]["node"]
+            commit_devices(plain, chosen, runner=fake, applier=gate)
+            assert load()[0]["server"] == chosen[0]["server"]
+            config_before = open(SINGBOX_CONFIG, "rb").read()
+            guard_rules = ruleset(load())
+            assert 'ip saddr 192.168.1.51 oifname { "gwacl-tun" } accept' in guard_rules
+            assert guard_rules.index("meta nfproto ipv6 fib") < guard_rules.index("meta nfproto != ipv4 accept")
+            assert "meta mark set" not in ruleset([dict(chosen[0], vpn=False)])
+            exception_base = json.load(open(SINGBOX_CONFIG))
+            exception_base["route"]["rule_set"].append({"type": "inline",
+                "tag": "gwacl-direct-domains", "rules": [
+                    {"domain_suffix": ["ggsel.net", "ggsel.com"]}]})
+            exception_config = build_singbox(load_tunnels(), exception_base)[0]
+            write_private(SINGBOX_CONFIG, exception_config)
+            assert 'ip saddr 192.168.1.51 oifname { "gwacl-tun" } accept' in ruleset(load())
+            exception_config["route"]["rules"][1]["outbound"] = "proxy"
+            write_private(SINGBOX_CONFIG, exception_config)
+            assert "ip saddr 192.168.1.51 fib daddr type != local drop" in ruleset(load())
+            write_private_text(SINGBOX_CONFIG, config_before.decode())
+            assert "ip saddr 192.168.1.51 fib daddr type != local drop" in ruleset(chosen, vpn_closed=True)
+            # Startup must install the pinned guard before waiting for a
+            # stopped backend; otherwise the gateway forwards directly.
+            fake.commands.clear()
+            startup_calls = []
+            def startup_apply(devs):
+                startup_calls.append((len(fake.commands), ruleset(devs)))
+            fake.active = None
+            fake.fail.add(("systemctl", "restart"))
+            initialize_tunnels(runner=fake, applier=startup_apply)
+            assert startup_calls[0][0] == 0
+            assert "chain device_guard" in startup_calls[0][1]
+            assert "ip saddr 192.168.1.51 fib daddr type != local drop" in startup_calls[0][1]
+            assert _vpn_closed
+            initialize_tunnels(runner=fake, applier=startup_apply)
+            assert fake.active == "singbox" and not _vpn_closed
+            # Simulate a process dying after the candidate started but before
+            # devices.json was committed: stored A, running automatic config.
+            crash_config = json.load(open(SINGBOX_CONFIG))
+            crash_config = _device_routes(crash_config, [], {})
+            write_private(SINGBOX_CONFIG, crash_config)
+            assert 'ip saddr 192.168.1.51 oifname' not in ruleset(load())
+            initialize_tunnels(runner=fake, applier=startup_apply)
+            restored = json.load(open(SINGBOX_CONFIG))
+            assert restored["route"]["rules"][0]["outbound"].endswith("-A")
+            assert 'ip saddr 192.168.1.51 oifname' in ruleset(load())
+            config_before = open(SINGBOX_CONFIG, "rb").read()
+            next_choice = [dict(chosen[0])]
+            select_device_server(next_choice[0], options[1]["id"])
+            fake.fail.add(("systemctl", "restart"))
+            try:
+                commit_devices(chosen, next_choice, runner=fake, applier=gate)
+                raise AssertionError("a failed backend committed the new server")
+            except VpnError:
+                pass
+            assert load()[0]["server"] == chosen[0]["server"]
+            assert open(SINGBOX_CONFIG, "rb").read() == config_before
+            assert fake.active == "singbox" and not _vpn_closed
+            fail_reopen = [True]
+            def reopen_fails_once(devs):
+                if not _vpn_closed and fail_reopen[0]:
+                    fail_reopen[0] = False
+                    raise OSError("nft reopen failed after device save")
+            try:
+                commit_devices(chosen, next_choice, runner=fake, applier=reopen_fails_once)
+                raise AssertionError("a failed firewall reopen committed an assignment")
+            except VpnError:
+                pass
+            assert load()[0]["server"] == chosen[0]["server"]
+            assert open(SINGBOX_CONFIG, "rb").read() == config_before
+            assert fake.active == "singbox" and not _vpn_closed
+            renamed = [dict(chosen[0], name="new name")]
+            ncommands = len(fake.commands)
+            commit_devices(chosen, renamed, runner=fake, applier=gate)
+            assert len(fake.commands) == ncommands, "renaming must not restart the tunnel"
+            moved = [dict(renamed[0], ip="192.168.1.52")]
+            commit_devices(renamed, moved, runner=fake, applier=gate)
+            assert json.load(open(SINGBOX_CONFIG))["route"]["rule_set"][0]["rules"] == [
+                {"source_ip_cidr": ["192.168.1.52/32"]}]
+            # A healthy service can have the wrong Xray mapping after a
+            # torn two-file write. Startup must replace both runtime halves.
+            native_mode = xray_ready
+            xray_ready = lambda: True
+            try:
+                expected_xray = build_singbox(load_tunnels())[2]
+                assert expected_xray is not None
+                write_private(XRAY_CONFIG, {"inbounds": [], "outbounds": []})
+                fake.xray = True
+                fake.commands.clear()
+                startup_calls.clear()
+                initialize_tunnels(runner=fake, applier=startup_apply)
+                assert json.load(open(XRAY_CONFIG)) == expected_xray
+                assert any(argv[:3] == ["systemctl", "restart", XRAY_UNIT]
+                           for argv, kwargs in fake.commands)
+                assert any(argv[:3] == ["systemctl", "restart", "sing-box"]
+                           for argv, kwargs in fake.commands)
+                assert "ip saddr 192.168.1.52 fib daddr type != local drop" in startup_calls[0][1]
+            finally:
+                xray_ready = native_mode
+            vpn_enable(sub["id"], runner=fake, applier=gate)
+            vpn_refresh(sub["id"], runner=fake, applier=gate,
+                        fetcher=lambda url: body.replace("#A", "#renamed"))
+            assert json.load(open(SINGBOX_CONFIG))["route"]["rules"][0]["action"] == "route"
+            vpn_nodes(sub["id"], [node_id("renamed")], runner=fake, applier=gate)
+            assert json.load(open(SINGBOX_CONFIG))["route"]["rules"][0]["action"] == "reject"
+            vpn_disable(sub["id"], runner=fake, applier=gate)
+            assert "chain device_guard" in ruleset(load())
+            automatic = [dict(moved[0])]
+            select_device_server(automatic[0], "")
+            commit_devices(moved, automatic, runner=fake, applier=gate)
+            assert not load()[0].get("server")
+            assert "chain device_guard" not in ruleset(load())
+        finally:
+            CONFIG, TUNNELS, TUNNEL_DIR, SINGBOX_CONFIG, DEVICES = keep_pin
+            CFG["vpn_mark"], _vpn_closed = mark_pin, closed_pin
+            _devs["mtime"] = None
 
     with tempfile.TemporaryDirectory() as td:
         old_paths = CONFIG, TUNNELS, TUNNEL_DIR, SINGBOX_CONFIG
@@ -7915,6 +8557,52 @@ PersistentKeepalive = 25
                 "error"] == "rollback-failed"
         finally:
             (CONFIG, TUNNELS, TUNNEL_DIR, SINGBOX_CONFIG) = old_paths
+            CFG["vpn_mark"], _vpn_closed = old_mark, old_closed
+
+    # JSON exports use the same private storage, selection and backend path.
+    with tempfile.TemporaryDirectory() as td:
+        old_paths = CONFIG, TUNNELS, TUNNEL_DIR, SINGBOX_CONFIG, XRAY_CONFIG, xray_ready
+        old_mark, old_closed = CFG.get("vpn_mark"), _vpn_closed
+        CONFIG, TUNNELS = os.path.join(td, "config.json"), os.path.join(td, "tunnels.json")
+        TUNNEL_DIR = os.path.join(td, "tunnels")
+        SINGBOX_CONFIG, XRAY_CONFIG = os.path.join(td, "sb.json"), os.path.join(td, "xr.json")
+        xray_ready = lambda: True
+        fake = FakeVpn()
+        try:
+            write_private(CONFIG, dict(DEFAULTS, vpn_mark=0, bypass=0))
+            CFG["vpn_mark"] = 0
+            save_tunnels([])
+            uid = "5eb99d66-0000-0000-0000-000000000000"
+            exported = [{"remarks": name, "outbounds": [{"protocol": "vless",
+                "settings": {"vnext": [{"address": host, "port": 443,
+                                        "users": [{"id": uid, "encryption": "none"}]}]},
+                "streamSettings": {"network": "ws", "security": "tls",
+                    "tlsSettings": {"serverName": "s.example"},
+                    "wsSettings": {"path": "/socket"}}}]}
+                for name, host in (("A", "a.example"), ("B", "b.example"))]
+            exported[0]["description"] = " " * (280 << 10)
+            source = json.dumps(exported)
+            row = vpn_add({"kind": "subscription", "name": "JSON",
+                           "url": "https://provider.example/private-json-token"},
+                          fetcher=lambda url: source)
+            assert row["nodes"] == 2 and not row["enabled"]
+            assert os.stat(tunnel_path(row["id"], ".json")).st_mode & 0o777 == 0o600
+            public = json.dumps(vpn_node_list(row["id"])) + open(TUNNELS).read()
+            assert not any(secret in public for secret in
+                           (uid, "a.example", "b.example", "private-json-token", "_xray"))
+            vpn_nodes(row["id"], [node_id("B")])
+            vpn_enable(row["id"], runner=fake, applier=gate_apply)
+            assert fake.active == "singbox" and fake.xray and not _vpn_closed
+            assert json.load(open(XRAY_CONFIG))["outbounds"][0]["streamSettings"]["wsSettings"] == \
+                {"path": "/socket"}
+            exported[1]["remarks"] = "Renamed B"
+            vpn_refresh(row["id"], runner=fake, applier=gate_apply,
+                        fetcher=lambda url: json.dumps(exported))
+            assert [(n["name"], n["on"]) for n in vpn_node_list(row["id"])] == \
+                [("A", True), ("Renamed B", False)]
+            vpn_disable(row["id"], runner=fake, applier=gate_apply)
+        finally:
+            CONFIG, TUNNELS, TUNNEL_DIR, SINGBOX_CONFIG, XRAY_CONFIG, xray_ready = old_paths
             CFG["vpn_mark"], _vpn_closed = old_mark, old_closed
 
     # --- VLESS through Xray: its unit beside sing-box ---
@@ -8627,6 +9315,46 @@ PersistentKeepalive = 25
             marks = {n["name"]: n["up"] for n in vpn_node_list(tid)}
             assert marks == {"Frankfurt": True, "Amsterdam": False,
                              "Amsterdam 2": True}, marks
+
+            # New nodes start on; renamed or reordered old nodes keep their
+            # choice, including two nodes with the same displayed name.
+            new_node = f"vless://{uid}@new.example:443?security=tls#Amsterdam"
+            lines = body.splitlines()
+            for fresh, expected in (
+                (body + "\n" + new_node.replace("#Amsterdam", "#Oslo"),
+                 [True, False, True, False, True]),
+                (body.replace("#Amsterdam", "#Netherlands") + "\n" + new_node,
+                 [True, False, True, False, True]),
+                (new_node + "\n" + body,
+                 [True, True, False, True, False]),
+                ("\n".join((lines[0], lines[2], lines[1], lines[3], new_node)),
+                 [True, True, False, False, True]),
+                (body.replace("b.example", "replacement.example") + "\n"
+                 + new_node.replace("#Amsterdam", "#Oslo"),
+                 [True, False, True, False, True]),
+            ):
+                row = vpn_add({"kind": "subscription", "name": "refresh choice",
+                               "url": "https://provider.example/token"},
+                              fetcher=lambda url: body)
+                vpn_nodes(row["id"], [node_id("Amsterdam"),
+                                      node_id("secret.example")])
+                vpn_refresh(row["id"], fetcher=lambda url: fresh)
+                actual = [n["on"] for n in vpn_node_list(row["id"])]
+                assert actual == expected, (actual, expected)
+                selected = sub_convert(row["id"],
+                                       load_subscription_secret(row["id"]))
+                assert {out["server"] for out in selected} == \
+                    {"a.example", "c.example", "new.example"}, selected
+
+            # A page opened before a refresh must not erase the saved choice
+            # by submitting ids that no longer identify any offered node.
+            before_secret = _read(tunnel_path(tid, ".json"))
+            try:
+                vpn_nodes(tid, [node_id("no longer offered")])
+                raise AssertionError("a stale node selection was accepted")
+            except VpnError as e:
+                assert str(e) == "validation-failed"
+            assert _read(tunnel_path(tid, ".json")) == before_secret
         finally:
             TUNNELS, TUNNEL_DIR, SINGBOX_CONFIG = old_paths
 
@@ -8707,6 +9435,24 @@ PersistentKeepalive = 25
         assert f"ip saddr {a} meta mark set" in ruleset(
             [dict(d[0], vpn=False, mac=junk), d[1]]), "junk falls back to the address"
     assert is_mac("AA:BB:CC:DD:EE:FF"), "the ARP cache is lowercase, a lease file need not be"
+
+    # VIA_VPN_HOSTS undo the mark, but only for the devices that got one.
+    assert "@via_vpn" not in ruleset(d), "nobody past the tunnel, nothing to undo"
+    assert m.index("meta mark set 0x2024") < m.index("ip daddr @via_vpn meta mark set 0x0") \
+        < m.index("meta nfproto != ipv4 accept"), "undone after it is set, before v4 only"
+    global _via_vpn_at
+    calls = []
+    answer = lambda host, *a: [(0, 0, 0, "", ("203.0.113.7", 443))]
+    via_vpn_resolve(answer, lambda cmd, **k: calls.append(cmd))
+    assert calls and "203.0.113.7" in calls[0][-1] and "203.0.113.7" in _via_vpn_ips
+    assert "elements = { 203.0.113.7 }" in ruleset(d), "a rebuild keeps what was resolved"
+    via_vpn_resolve(answer, lambda cmd, **k: calls.append(cmd))
+    assert len(calls) == 1, "once an hour, not once a tick"
+    _via_vpn_at = LONG_AGO
+    via_vpn_resolve(answer, lambda cmd, **k: calls.append(cmd))
+    assert len(calls) == 1, "nothing new, no nft call"
+    _via_vpn_ips.clear()
+    _via_vpn_at = LONG_AGO
 
     CFG["vpn_mark"] = 0
     assert "meta mark" not in ruleset([dict(d[0], vpn=False), d[1]]), \
@@ -8992,7 +9738,6 @@ PersistentKeepalive = 25
     # write; a poll that moved bytes waits for the window; and what waits must
     # not be lost, so the same reading has to come back after a restart.
     with tempfile.TemporaryDirectory() as td:
-        global TRAFFIC, TODAY, nft_table, load, _hist, _flushed, _dirty
         global _cold, _hot_date, _polled
         keep_io = (TRAFFIC, TODAY, nft_table, load)
         TRAFFIC = os.path.join(td, "traffic.json")
@@ -9163,7 +9908,6 @@ PersistentKeepalive = 25
     # Devices: the file is read again only when it changes, a timer runs the
     # state back the other way once, and an entry follows its hardware address.
     with tempfile.TemporaryDirectory() as td:
-        global DEVICES, apply, lan_names, lease_macs, _devs_stamp
         keep_dev = (DEVICES, TRAFFIC, TODAY, apply, lan_names, nft_table,
                     lease_macs)
         # A gateway running its own selftest has a real lease file, and the
@@ -9513,7 +10257,7 @@ PersistentKeepalive = 25
     def boom(*a, **k):
         raise OSError(28, "No space left on device")
 
-    steps = ["poll", "expire", "track_macs", "vpn_poll", "vpn_auto_refresh",
+    steps = ["poll", "expire", "track_macs", "vpn_poll", "vpn_auto_refresh", "via_vpn_resolve",
              "check_update"]
     for broken in steps:
         for name in steps:
@@ -9538,6 +10282,25 @@ PersistentKeepalive = 25
     print("selftest ok")
 
 
+
+def initialize_tunnels(runner=None, applier=None):
+    """Install pinned protection before reconciliation can wait for a backend."""
+    install_rules = applier or apply
+    devs = load()
+    if any(dev.get("server") for dev in devs):
+        # Both config files and the live Xray SOCKS port mapping may be from
+        # different sides of an interrupted switch. Trust neither until the
+        # saved assignment has rebuilt and restarted the complete backend.
+        set_transit_closed(True, lambda devs: None)
+        install_rules(devs)
+    try:
+        reconcile_tunnels(runner=runner, applier=lambda devs: None)
+    except Exception:
+        if any(row.get("enabled") for row in load_tunnels()):
+            set_transit_closed(True, lambda devs: None)
+    install_rules(load())
+
+
 def main():
     if "--version" in sys.argv:
         print(VERSION)
@@ -9560,15 +10323,9 @@ def main():
             sys.exit(T["noIface"].replace("{iface}", IFACE).replace("{cfg}", CONFIG))
         if not conf()["pw"]:
             print(T["noPwWarn"].replace("{cmd}", sys.argv[0]), file=sys.stderr)
-        # Reconciliation is allowed to fail; the HTTP panel is how the broken
-        # profile is repaired. Its only startup side effect here is the guard
-        # flag; the real table is installed once, just below.
-        try:
-            reconcile_tunnels(applier=lambda devs: None)
-        except Exception:
-            if any(row.get("enabled") for row in load_tunnels()):
-                set_transit_closed(True, lambda devs: None)
-        apply(load())  # on start (a reboot included) raise the table from disk
+        # Protection precedes waits for a broken tunnel. Reconciliation may
+        # fail; the HTTP panel is how that profile is repaired.
+        initialize_tunnels()
         # systemd stops the service on every update; the buffered counters go
         # out with it rather than waiting for a flush that never comes.
         signal.signal(signal.SIGTERM, lambda *a: (stop(), sys.exit(0)))

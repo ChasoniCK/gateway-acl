@@ -46,3 +46,23 @@ jobs:
            {"ip":"192.168.1.54","name":"d","on":true,"vpn":false}]
           JSON
           GWACL_DIR=etc python3 panel.py --dump | sudo nft -c -f -
+          # Exercise pinned-client direct/v6 guards and named TUN exceptions.
+          cat > etc/devices.json <<'JSON'
+          [{"ip":"192.168.1.51","on":true,"mac":"aa:bb:cc:dd:ee:01",
+            "server":{"profile":"t000000000001","node":"missing","name":"A"}},
+           {"ip":"192.168.1.52","on":true,"mac":"aa:bb:cc:dd:ee:02",
+            "server":{"profile":"t000000000001","node":"missing","name":"B"}}]
+          JSON
+          cat > etc/tunnels.json <<'JSON'
+          [{"id":"t000000000001","kind":"subscription","enabled":true,"name":"Test"}]
+          JSON
+          GWACL_DIR=etc python3 - <<'PY'
+          import json, panel
+          tag = 'sub-t000000000001-Test'
+          config = {'inbounds': [{'type': 'tun', 'interface_name': 'gwacl-tun'}],
+                    'outbounds': [{'tag': tag}]}
+          config = panel._device_routes(config, panel.load(), {('t000000000001', 'missing'): tag})
+          with open('etc/singbox.json', 'w') as f:
+              json.dump(config, f)
+          PY
+          GWACL_DIR=etc GWACL_SINGBOX_CONFIG=etc/singbox.json python3 panel.py --dump | sudo nft -c -f -

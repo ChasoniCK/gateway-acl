@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turn subscription links into sing-box outbounds, and VLESS nodes into Xray.
+"""Turn subscriptions into sing-box outbounds, with Xray JSON and VLESS support.
 
 The installer uses the CLI for legacy setup, and the panel imports the same
 parser for managed profiles. A URL is passed directly only by the legacy CLI;
@@ -41,7 +41,7 @@ GROUP = "proxy"          # the tag every route rule in a generated config points
 DIRECT = "direct"
 OWNED = "sub-"           # what this program is allowed to delete and rewrite
 TIMEOUT = 20
-SUB_BODY_MAX = 128 << 10
+SUB_BODY_MAX = 2 << 20
 MACHINE_ID = "/etc/machine-id"
 
 # sing-box does not implement Xray's xhttp transport and shows no sign of
@@ -149,7 +149,7 @@ def fetch(url, timeout=TIMEOUT, limit=SUB_BODY_MAX, with_headers=False):
 
 
 def links(body):
-    """The `scheme://` lines of a subscription, whether or not it is base64.
+    """Share links or Xray outbound objects, optionally wrapped in base64.
 
     Decoding is tried first and its failure is not an error: some providers
     answer with the bare list.
@@ -158,7 +158,88 @@ def links(body):
         body = _b64(body).decode("utf-8", "replace")
     except Exception:
         pass
+    body = body.lstrip("\ufeff \t\r\n")
+    if body.startswith(("{", "[")):
+        try:
+            profiles = json.loads(body)
+        except ValueError:
+            raise ValueError("unreadable JSON subscription") from None
+        if isinstance(profiles, dict):
+            profiles = [profiles]
+        nodes = []
+        for profile in profiles:
+            if not isinstance(profile, dict):
+                continue
+            rows = profile.get("outbounds", [profile])
+            if not isinstance(rows, list):
+                continue
+            rows = [row for row in rows if isinstance(row, dict)
+                    and row.get("protocol") not in ("freedom", "blackhole", "dns")]
+            for n, row in enumerate(rows, 1):
+                name = (profile.get("remarks") or row.get("remarks")
+                        or row.get("tag") or "node")
+                if len(rows) > 1 and profile.get("remarks"):
+                    name = f"{name} / {row.get('tag') or n}"
+                nodes.append(dict(row, _name=str(name)))
+        return nodes
     return [l.strip() for l in body.splitlines() if "://" in l]
+
+
+def _xray_settings(value, sockopt):
+    """Copy remote connection settings, refusing local files and detours."""
+    if isinstance(value, dict):
+        if any(k.lower().endswith("file") or k.lower() in
+               ("masterkeylog", "proxysettings", "dialerproxy") for k in value):
+            raise Unsupported("local files or chained outbounds")
+        if any(k.lower() == "network" and v in ("domainsocket", "unix")
+               for k, v in value.items()):
+            raise Unsupported("local socket transport")
+        copied = {k: _xray_settings(v, sockopt) for k, v in value.items()}
+        for k in copied:
+            if k.lower() == "sockopt":
+                copied[k] = dict(sockopt)
+        return copied
+    if isinstance(value, list):
+        return [_xray_settings(v, sockopt) for v in value]
+    return value
+
+
+def _json_outbound(node, tag, xray):
+    if not xray:
+        raise Unsupported("Xray JSON requires Xray")
+    protocol, settings = node.get("protocol"), node.get("settings", {})
+    if protocol in ("vless", "vmess"):
+        peers = settings.get("vnext", [])
+        if len(peers) != 1 or len(peers[0].get("users", [])) != 1:
+            raise Unsupported("expected one remote peer and user")
+        peer, user = peers[0], peers[0]["users"][0]
+        credentials = {"uuid": user["id"]}
+    elif protocol in ("trojan", "shadowsocks"):
+        peers = settings.get("servers", [])
+        if len(peers) != 1:
+            raise Unsupported("expected one remote peer")
+        peer = peers[0]
+        credentials = {"password": peer["password"]}
+    elif protocol == "hysteria":
+        peer = settings
+        credentials = {"password": node.get("streamSettings", {}).get(
+            "hysteriaSettings", {}).get("auth", "")}
+    else:
+        raise Unsupported("unsupported JSON protocol")
+    host, port = peer.get("address"), peer.get("port")
+    if (not isinstance(host, str) or not host or any(
+            c.isspace() or c in "/\\\0" for c in host)
+            or type(port) is not int or not 1 <= port <= 65535):
+        raise Unsupported("invalid remote endpoint")
+    # A provider's inbounds, DNS, routes and logging never enter our config.
+    # Only the independent dialler is imported, with our socket mark and DNS.
+    if node.get("proxySettings"):
+        raise Unsupported("chained outbound")
+    raw = _xray_settings({k: node[k] for k in
+                          ("protocol", "settings", "streamSettings", "mux")
+                          if k in node}, {})
+    return {"type": "xray", "tag": tag, "server": host, "server_port": port,
+            **credentials, "_xray": raw}
 
 
 def _tls(q, host):
@@ -231,14 +312,17 @@ def outbound(link, tag, xray=False):
     Raises Unsupported for anything this sing-box would refuse to load. The
     caller reports it and carries on with the rest of the list.
     """
-    p = urlsplit(link)
-    q = dict(parse_qsl(p.query))
-    if p.scheme == "vless":
-        o = _vless(p, q, tag, xray)
-    elif p.scheme == "ss":
-        o = _ss(p, tag)
+    if isinstance(link, dict):
+        o = _json_outbound(link, tag, xray)
     else:
-        raise Unsupported(f"protocol {p.scheme}")
+        p = urlsplit(link)
+        q = dict(parse_qsl(p.query))
+        if p.scheme == "vless":
+            o = _vless(p, q, tag, xray)
+        elif p.scheme == "ss":
+            o = _ss(p, tag)
+        else:
+            raise Unsupported(f"protocol {p.scheme}")
     # 0.0.0.0 is where a provider puts a message instead of a server: "app not
     # supported", "limit reached". sing-box loads it without complaint, so a
     # refusal would take the place of the nodes that were working.
@@ -250,6 +334,8 @@ def outbound(link, tag, xray=False):
 
 def node_name(link):
     """What the provider called the node: the flag and country, in practice."""
+    if isinstance(link, dict):
+        return " ".join(link["_name"].split())
     p = urlsplit(link)
     return " ".join((unquote(p.fragment).strip() or p.hostname or "node").split())
 
@@ -322,7 +408,9 @@ def convert(body, warn=lambda s: None, exclude=None, prefix=OWNED, taken=None,
                 continue
             outs.append(outbound(link, tag, xray))
         except Unsupported as e:
-            warn(f"{urlsplit(link).scheme}://{urlsplit(link).hostname}: {e}")
+            source = "JSON node" if isinstance(link, dict) else \
+                f"{urlsplit(link).scheme}://{urlsplit(link).hostname}"
+            warn(f"{source}: {e}")
         except Exception as e:  # a malformed link is one node, not the run
             warn(f"unreadable link: {e}")
     return outs
@@ -411,7 +499,13 @@ def fresh(outs, iface, group=GROUP):
 
 
 def xray_outbound(o, sockopt):
-    """One VLESS node as an Xray outbound, under the tag it had in sing-box."""
+    """One imported JSON or VLESS node, under the tag it had in sing-box."""
+    if o.get("type") == "xray":
+        sockopt = dict(sockopt, domainStrategy="UseIPv4")
+        raw = _xray_settings(o["_xray"], sockopt)
+        raw["tag"] = o["tag"]
+        raw.setdefault("streamSettings", {})["sockopt"] = sockopt
+        return raw
     tls, tr = o.get("tls") or {}, o.get("transport") or {}
     user = {"id": o["uuid"], "encryption": o.get("encryption", "none")}
     if o.get("flow"):
@@ -446,7 +540,7 @@ def xray_outbound(o, sockopt):
 
 
 def xray_split(outs, mark, port=XRAY_PORT):
-    """Hand every VLESS node to Xray: (sing-box outbounds, Xray config or None).
+    """Hand JSON and VLESS nodes to Xray: (sing-box outbounds, config or None).
 
     sing-box keeps the node under its own tag, now a SOCKS client of one local
     port, so the group, the hand-picked selection and every route rule naming
@@ -461,7 +555,7 @@ def xray_split(outs, mark, port=XRAY_PORT):
     sb, inbounds, outbounds, rules = [], [], [], []
     sockopt = {"mark": mark} if mark else {}
     for o in outs:
-        if o.get("type") != "vless":
+        if o.get("type") not in ("vless", "xray"):
             sb.append(o)
             continue
         listen = port + len(inbounds)
@@ -555,6 +649,10 @@ def selftest():
             pass
         _open = lambda req, timeout: Response(b"12345678")
         assert fetch("https://provider.example/sub", limit=8) == "12345678"
+        large = b" " * (280 << 10)
+        _open = lambda req, timeout: Response(large)
+        assert fetch("https://provider.example/sub") == large.decode(), \
+            "a JSON subscription larger than 128 KiB must download intact"
         _open = lambda req, timeout: Response(
             b"ok", "https://redirected.example/sub")
         try:
@@ -746,6 +844,101 @@ def selftest():
         f["outbounds"][0]["outbounds"], "the group lists every node it was given"
 
     # --- VLESS through Xray ---
+    exported = {
+        "remarks": "Germany", "inbounds": [{"listen": "0.0.0.0"}],
+        "dns": {"servers": ["provider.example"]},
+        "routing": {"rules": [{"outboundTag": "direct"}]},
+        "outbounds": [{
+            "tag": "proxy", "protocol": "vless",
+            "settings": {"vnext": [{"address": "json.example", "port": 443,
+                "users": [{"id": uid, "encryption": "none",
+                           "flow": "xtls-rprx-vision"}]}]},
+            "streamSettings": {"network": "tcp", "security": "reality",
+                "realitySettings": {"serverName": "s.example",
+                    "publicKey": pbk, "shortId": "ab12",
+                    "fingerprint": "chrome"}},
+            "mux": {"enabled": False}},
+            {"protocol": "freedom", "tag": "direct"},
+            {"protocol": "blackhole", "tag": "block"}]}
+    encoded = json.dumps(exported)
+    for body in (encoded, json.dumps([exported]), "\ufeff" + encoded,
+                 base64.b64encode(encoded.encode()).decode()):
+        nodes = convert(body, xray=True)
+        assert len(nodes) == 1 and nodes[0]["tag"] == "sub-Germany", \
+            "single and array Xray exports import their VPN outbounds"
+        assert nodes[0]["server"] == "json.example"
+        sb_json, xr_json = xray_split(nodes, 0x3000)
+        assert sb_json[0]["type"] == "socks"
+        dial = xr_json["outbounds"][0]
+        assert dial["settings"] == exported["outbounds"][0]["settings"]
+        assert dial["streamSettings"]["realitySettings"] == \
+            exported["outbounds"][0]["streamSettings"]["realitySettings"]
+        assert dial["mux"] == {"enabled": False}
+        assert dial["streamSettings"]["sockopt"] == \
+            {"mark": 0x3000, "domainStrategy": "UseIPv4"}
+        assert xr_json["inbounds"][0]["listen"] == "127.0.0.1"
+        assert "provider.example" not in json.dumps(xr_json)
+    assert convert(encoded) == [], "JSON VLESS must not reach sing-box directly"
+    assert convert(encoded, exclude="germany", xray=True) == []
+    assert convert(encoded, skip=["Germany"], xray=True) == []
+    assert [n["tag"] for n in convert(json.dumps([exported, exported]),
+                                     skip=["Germany"], xray=True)] == ["sub-Germany 2"]
+    assert json.dumps(exported) == encoded, "import does not mutate its input"
+
+    websocket = json.loads(encoded)
+    stream = websocket["outbounds"][0]["streamSettings"]
+    stream.update(network="ws", security="tls",
+                  wsSettings={"path": "/socket", "headers": {"Host": "s.example"}},
+                  tlsSettings={"serverName": "s.example", "alpn": ["h2"],
+                               "enableSessionResumption": True},
+                  sockopt={"mark": 123, "interface": "wrong0"})
+    ws_nodes = convert(json.dumps(websocket), xray=True)
+    ws_dial = xray_split(ws_nodes, 0x3000)[1]["outbounds"][0]
+    assert ws_dial["streamSettings"]["wsSettings"] == stream["wsSettings"]
+    assert ws_dial["streamSettings"]["tlsSettings"] == stream["tlsSettings"]
+    assert ws_dial["streamSettings"]["sockopt"] == \
+        {"mark": 0x3000, "domainStrategy": "UseIPv4"}
+    assert "mark" not in xray_split(ws_nodes, 0)[1]["outbounds"][0]["streamSettings"]["sockopt"]
+
+    hysteria = {"remarks": "Hysteria", "outbounds": [{"protocol": "hysteria",
+        "settings": {"address": "hy.example", "port": 443, "version": 2},
+        "streamSettings": {"network": "hysteria", "security": "tls",
+            "tlsSettings": {"serverName": "s.example"},
+            "hysteriaSettings": {"auth": "private-auth"}}}]}
+    hy_nodes = convert(json.dumps(hysteria), xray=True)
+    assert len(hy_nodes) == 1 and hy_nodes[0]["server"] == "hy.example"
+    assert hy_nodes[0]["password"] == "private-auth"
+    assert xray_split(hy_nodes, 0x3000)[1]["outbounds"][0]["protocol"] == "hysteria"
+    for protocol in ("trojan", "shadowsocks"):
+        node = {"remarks": protocol, "outbounds": [{"protocol": protocol,
+            "settings": {"servers": [{"address": "other.example", "port": 443,
+                                      "password": "private-password"}]}}]}
+        nodes = convert(json.dumps(node), xray=True)
+        assert nodes[0]["password"] == "private-password"
+        assert xray_split(nodes, 0x3000)[1]["outbounds"][0]["protocol"] == protocol
+
+    # Provider JSON can describe a whole local application. Only independent
+    # remote diallers belong on this gateway; local files and detours do not.
+    for field, value in (("keyFile", "/etc/private-key"),
+                         ("masterKeyLog", "/tmp/keys"),
+                         ("MasterKeyLog", "/tmp/keys"),
+                         ("dialerProxy", "other-outbound")):
+        unsafe = json.loads(encoded)
+        unsafe["outbounds"][0]["streamSettings"][field] = value
+        assert convert(json.dumps([unsafe, exported]), xray=True)[0]["server"] == "json.example"
+        assert len(convert(json.dumps([unsafe, exported]), xray=True)) == 1, field
+    malformed = {"remarks": "Broken", "outbounds": [None, {},
+        {"protocol": "vless", "settings": {"vnext": []}}]}
+    assert len(convert(json.dumps([None, malformed, exported]), xray=True)) == 1
+    placeholder = json.loads(encoded)
+    placeholder["outbounds"][0]["settings"]["vnext"][0]["address"] = "0.0.0.0"
+    assert convert(json.dumps(placeholder), xray=True) == []
+    try:
+        convert('{"private-token":', xray=True)
+        raise AssertionError("damaged JSON must not be treated as share links")
+    except ValueError as e:
+        assert "private-token" not in str(e)
+
     xh = (f"vless://{uid}@c.example:6443?encryption=none&type=xhttp&path=%2Fx"
           f"&mode=auto&security=reality&sni=s.example&fp=qq&pbk={pbk}#China")
     assert convert(xh) == [], "no Xray, no xhttp"

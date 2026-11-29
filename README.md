@@ -46,9 +46,20 @@ device ──► this Linux host ──► uplink or tunnel (sing-box / WireGuar
   tunnel ignores: `"vpn_mark"` in `config.json`, `8228` (`0x2024`) for sing-box,
   `51820` for a stock wg-quick, `0` to hide the switch. Read that number off
   your own host, because the neighbouring mark does the opposite. The mark goes
-  on the hardware address, so IPv4 and IPv6 leave together. Half a device out
+  on the hardware address, so IPv4 and IPv6 leave together. Rockstar
+  (Social Club, GTA Online) is the exception: the gateway resolves its hosts
+  (`VIA_VPN_HOSTS`) hourly and IPv4 to them still takes the tunnel. Half a device out
   of the tunnel is a device every site still places at the exit node. See
   [docs/singbox.md](docs/singbox.md).
+- **Pin a device to one server.** Expand its row and choose a server from an
+  enabled subscription under **Device server**. Other devices keep the common
+  automatic choice. If the selected server disappears, is disabled or cannot
+  connect, this device has no internet; it never switches to another server or
+  direct access. Explicitly configured site exceptions take precedence over
+  the pinned server. Its MAC must be known; IPv6 transit is blocked for pinned
+  devices. Choose **Automatic** to remove the assignment. Applying a change
+  restarts the shared tunnel and may briefly interrupt other devices. While
+  saving, the picker keeps your choice visible and prevents another selection.
 - **Devices follow their hardware address.** If DHCP hands a known device
   another address, the entry moves there with its name, its switch and all of
   its traffic history, instead of quietly becoming a rule for nobody.
@@ -197,6 +208,13 @@ single sing-box `proxy` group, while each source can be refreshed or deleted
 independently. The group is a `urltest`, so excluding domestic nodes still
 matters. Otherwise a nearby node wins on latency and the tunnel exits at home.
 
+The downloaded body may be a plain or base64 list of share links, one Xray JSON
+configuration, or an array of Xray configurations, up to 2 MiB. JSON imports
+require Xray. Each remote outbound becomes a selectable node, preserving its
+transport, TLS and Reality settings. Provider DNS, routing, local listeners and
+logging are not imported; direct/block entries are skipped. Local-file references
+and chained outbounds are refused.
+
 Read the names before writing the expression. A provider's name says where the
 node is *entered*, not where it leaves. `Россия (Reality)` comes out in Russia,
 and `Россия через Финляндию` goes in there and out in Finland. The second kind
@@ -236,9 +254,10 @@ guessing a pattern. The list filters by name and sorts in provider order, by
 latency, or with answering nodes first. Each node carries the mark from the last
 check, *answers* or *silent*, so you choose by looking at the result rather than at the name. The
 selection lives in the subscription's owner-only file beside its link and
-survives a refresh. It is keyed on the node's name rather than its position in
-the list, and a refresh only prunes what the provider has stopped listing. There
-is no such thing as an empty subscription: at least one node has to stay. To use
+survives a refresh. A refresh matches unchanged connection settings before
+falling back to names, so renamed or reordered nodes keep their selection and
+new nodes start enabled. Only nodes the provider has stopped listing are pruned.
+There is no such thing as an empty subscription: at least one node has to stay. To use
 none of it, disable or delete the profile.
 
 A **check** button sits on every profile and switches nothing. It answers
@@ -422,16 +441,18 @@ how to test a ruleset without touching your host, see
 
 ## Limitations
 
-- IPv4 only. IPv6 is passed through untouched.
+- Device accounting and allowlisting use IPv4. IPv6 passes through untouched
+  except for devices pinned to a server: their IPv6 transit is blocked.
 - Managed quick profiles require a full IPv4 default route and the matching tool
   installed. Installing those is the installer's job, not the running panel's:
   the panel reports what is missing but never fetches a program on its own. It
   does not support profile hooks or custom routing tables either, and
   deliberately refuses a switch while an unmanaged default-route tunnel is
   present.
-- The forwarding guard is transactional during a panel-managed switch. A backend
-  that crashes by itself can leak direct traffic until the next poll. There is
-  no early-boot kill-switch before gateway-acl starts, and no claim of one.
+- The forwarding guard is transactional during a panel-managed switch. For
+  devices without a pinned server, a crashed backend can leak direct traffic
+  until the next poll. Pinned devices also have a persistent forwarding guard.
+  There is no early-boot kill-switch before gateway-acl starts.
 - Traffic to the host itself (SSH, the panel) is counted too.
 - A timer is as precise as the counter poll. A device set to come back at 07:00
   comes back at the first poll past it. Same for a device that DHCP has moved:

@@ -9,6 +9,7 @@ python3 panel.py --selftest      # the whole test suite; asserts only, no networ
 python3 panel.py --dump          # print the generated ruleset
 python3 panel.py --version
 python3 singbox_sub.py --selftest   # the converter's own asserts, no network
+python3 tests/device_server_ui.py  # optional Chrome/Chromium UI regression, no network
 bash -n install.sh && shellcheck install.sh
 ```
 
@@ -286,11 +287,34 @@ and `ms` (what the last probe found per label) beside the link and cached body.
 an outbound tag minus its `sub-<id>-` prefix (`Germany` / `Germany 2`), and
 `convert()` allocates the tag before honouring `skip`, so dropping one node never
 renumbers its namesakes and never invalidates the other stored labels. The label
+selection is remapped by `sub_refresh_skip()` on refresh: unchanged connection
+settings match before names, so renaming or inserting a namesake does not turn
+an old disabled node on or a new node off. Unmatched nodes fall back to labels;
+the stored format stays the same. The label
 does **not** go to the browser: a link with no `#fragment` is named after its own
 server, so the page gets `node_id()` (a digest) plus a name that falls back to
 `#N` whenever the label is the address. Every read of a cached body goes through
 `sub_convert()`, which applies both the exclusion regex and `skip`. A caller
 that forgets one builds a config the panel does not claim to have built.
+
+**Device server assignments fail closed.** `devices.json` optionally holds
+`server` (`profile`, a connection fingerprint `node`, and safe `name`). Fingerprints
+exclude display tags and are computed before Xray splits outbounds. The panel owns
+`gwacl-device-*` inline rule sets and referencing routes; they precede all generic
+rules and reject missing assignments. Do not put them in the pure converter.
+`commit_devices()` uses the backend transaction for assignment changes and DHCP
+moves. Device edits, timer expiry and DHCP tracking serialize on `_vpn_lock`.
+The nftables guard blocks pinned IPv6 and direct forwarding, allowing IPv4 only
+into explicitly named TUN interfaces after verifying the saved assignment's
+route tag, source and enabled profile. Uncommitted/missing routes and closed
+switches also block pinned IPv4 in prerouting, ahead of interception. Startup
+rebuilds and restarts both backend halves with pinned devices, even when
+healthy: consistent files do not prove a consistent live Xray SOCKS mapping.
+New assignments require a known MAC. The optional domain-only inline set
+`gwacl-direct-domains` authorises explicit site exceptions before pins. Only the
+validated sniff/direct prefix from `_direct_exception_rules()` may precede a
+pin for the firewall's readiness check. Preserve it on refresh; never bypass a
+shared destination IP to implement a domain exception.
 
 **A probe is a reading and changes nothing.** `vpn_check()` answers "would this
 profile work" while the live backend keeps running. A subscription is converted

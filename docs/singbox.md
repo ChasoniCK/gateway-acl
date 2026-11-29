@@ -259,6 +259,25 @@ expression and cached body. Several sources may be enabled together.
 checks one merged candidate before restarting sing-box. The link and body never
 enter catalog JSON or an HTTP response.
 
+Subscription bodies are bounded at 2 MiB. Besides plain/base64 share links,
+the converter accepts a single Xray JSON config or an array of configs. It
+extracts independent remote outbounds (VLESS, VMess, Trojan, Shadowsocks or
+Hysteria) and hands them to Xray without rebuilding their transport settings.
+Each becomes a node named by the profile's remarks, with the outbound tag added
+when the profile contains several nodes. Provider inbounds, DNS, routing and
+logs are never merged into the gateway. Direct, block and DNS outbounds are
+ignored; local-file references, Unix socket transports and chained outbounds
+are rejected. Socket options, including nested download transports, use the
+gateway's own bypass mark and domain resolver strategy.
+The panel's reachability probe uses TCP; it does not establish the health of
+UDP-only Hysteria connections.
+
+Manual node choices are stored as labels in the private subscription file.
+A refresh first matches connection settings without the tag, then falls back
+to labels for unmatched nodes. Renaming or inserting a namesake therefore
+keeps the old node's choice, while new nodes start enabled. The refreshed
+labels are saved through the same commit and rollback path as the body.
+
 The tool owns exactly two things in an existing config: outbounds whose tag
 starts with `sub-`, and the member list of the `proxy` group. Everything else,
 including `route`, `dns`, `inbounds`, `experimental` and any outbound you wrote
@@ -280,6 +299,62 @@ On the first v1.5 start, old `sub.url` and `sub.exclude` files are moved into on
 enabled `legacy/no-cache` profile without touching the working config or
 service. Its first successful refresh creates the cache and begins panel
 ownership.
+
+### Pinning a device to a server
+
+Expand a device row and choose **Device server**. Only enabled, selected nodes
+of enabled subscriptions are offered. The device's MAC must be known; the panel
+learns it from the same neighbour data used for DHCP tracking. **Automatic**
+removes the assignment. VPN bypass is unavailable while an assignment is set.
+
+`devices.json` stores the profile id, a SHA-256 digest of connection parameters
+excluding its display tag, and the browser-safe node name. Renaming a node or
+inserting a namesake therefore cannot redirect the device to a different server.
+Changing connection parameters makes it unavailable until explicitly selected
+again. Names, opaque ids and profile names are the only server data sent to the
+browser.
+
+The panel owns inline route rule sets tagged `gwacl-device-*` and their route
+rules. Their tags include a digest of the saved assignment, so the firewall
+can distinguish a committed route from a stale interrupted switch. These source
+IPv4 routes precede DNS hijacking, private/direct rules and
+the common urltest, except for explicitly configured direct-domain exceptions. An unavailable assignment produces a terminal `reject`;
+it never falls through to the shared group. Client DNS packets also follow the
+pinned outbound rather than the gateway's common DNS hijack. Server reachability
+is not implied by its presence in the picker.
+
+An optional inline rule set `gwacl-direct-domains` contains a single
+`domain_suffix` rule for explicit site exceptions. With this set configured,
+the panel puts sniffing and a route to the existing `direct` outbound before
+source pins. It preserves the set and rebuilds the ordering on every profile
+change. The firewall recognises only this exact validated prefix when checking
+that the source pin is present. No destination IP bypass is added: unrelated
+sites may share the same anti-DDoS address. The ggsel installation also adds a
+DNS rule for this set using a dedicated resolver with a direct detour; client
+DNS packets otherwise retain their existing routing policy. Safari may need
+the tab reloaded to create a new connection after installation.
+
+A separate nftables forward guard permits a pinned client's IPv4 transit only
+into explicitly named sing-box TUN interfaces. This remains in force when
+sing-box removes its own rules, a subscription is disabled/deleted or a quick
+profile replaces it. Forwarded direct traffic is dropped. Pinned MACs also
+have IPv6 transit blocked before sing-box interception, and cannot send another
+source IPv4 address past the old assignment while DHCP tracking catches up.
+Protection is installed before startup reconciliation waits for a backend.
+With pinned devices, startup rebuilds and restarts both sing-box and Xray from
+saved assignments even when the services report healthy. This also repairs a
+torn two-file write or a live Xray SOCKS mapping left from another candidate.
+Mismatched routes and in-progress switches block pinned IPv4
+in prerouting, before TCP interception as well as before forwarding.
+There is still no firewall guarantee before the gateway-acl service starts.
+Access addressed to the gateway itself stays available. Traffic sent directly
+to the LAN router instead of this gateway remains outside this program's control.
+
+Assignment changes, removal and DHCP moves rebuild the config through the
+existing validated backend-switch transaction. A failed candidate restores the
+old device file and configs. Restarting the shared backend interrupts existing
+connections, including other clients' connections; clients reconnect under the
+new assignment. A rename or timer change does not restart it.
 
 ### A urltest group always picks the node nearest home
 
