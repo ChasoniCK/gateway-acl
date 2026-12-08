@@ -907,10 +907,22 @@ systemctl enable gateway-acl >/dev/null 2>&1
 systemctl restart gateway-acl
 ok "systemd" "$M_UNITOK"
 
-sleep 1
+# Startup reconciles tunnels and resolves VIA_VPN_HOSTS before binding the HTTP
+# port, which can take more than one second; poll briefly while the unit stays up.
+listening=0
+i=0
+while [ "$i" -lt 30 ]; do
+  i=$((i + 1))
+  systemctl is-active --quiet gateway-acl || die "$M_NOSTART"
+  if ss -H -tln "sport = :$PORT" | grep -q .; then
+    listening=1
+    break
+  fi
+  sleep 0.5
+done
 systemctl is-active --quiet gateway-acl || die "$M_NOSTART"
 ok "gateway-acl" "$M_ACTIVE"
-ss -H -tln "sport = :$PORT" | grep -q . || die "$M_NOPORT $PORT"
+[ "$listening" = 1 ] || die "$M_NOPORT $PORT"
 ok "$PORT" "$M_LISTEN"
 nft list table inet gwacl >/dev/null || die "$M_NOTABLE"
 ok "inet gwacl" "$M_INKERNEL"
