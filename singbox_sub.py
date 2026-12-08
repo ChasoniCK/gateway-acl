@@ -204,9 +204,51 @@ def _xray_settings(value, sockopt):
     return value
 
 
+def _mbps(value):
+    """Parse a Hysteria bandwidth setting (int or '<N> mbps') into whole Mbps."""
+    if type(value) is int and value > 0:
+        return value
+    if isinstance(value, str):
+        m = re.fullmatch(r"\s*(\d+)\s*(?:m(?:bps|b/s)?)?\s*", value, re.I)
+        if m and int(m.group(1)) > 0:
+            return int(m.group(1))
+    return None
+
+
+def _native_hysteria2(node, tag, host, port, auth):
+    """Convert a standard Hysteria2 Xray JSON node to a native sing-box outbound.
+
+    Returns None when the node carries Xray-specific options (finalmask, mux,
+    certificate pins, or non-v2 version) so the caller can hand it to Xray.
+    """
+    settings = node.get("settings") or {}
+    stream = node.get("streamSettings") or {}
+    hy = stream.get("hysteriaSettings") or {}
+    version = settings.get("version", hy.get("version", 2))
+    if version != 2 or not auth or node.get("mux"):
+        return None
+    if stream.get("network") not in (None, "", "hysteria"):
+        return None
+    if stream.get("security") != "tls" or stream.get("finalmask"):
+        return None
+    tls_in = stream.get("tlsSettings") or {}
+    if any(k.lower().startswith("pinnedpeer") for k in tls_in):
+        return None
+    tls = {"enabled": True, "server_name": tls_in.get("serverName") or host}
+    if tls_in.get("allowInsecure"):
+        tls["insecure"] = True
+    o = {"type": "hysteria2", "tag": tag, "server": host, "server_port": port,
+         "password": auth, "tls": tls}
+    up = _mbps(hy.get("up_mbps", hy.get("up")))
+    down = _mbps(hy.get("down_mbps", hy.get("down")))
+    if up:
+        o["up_mbps"] = up
+    if down:
+        o["down_mbps"] = down
+    return o
+
+
 def _json_outbound(node, tag, xray):
-    if not xray:
-        raise Unsupported("Xray JSON requires Xray")
     protocol, settings = node.get("protocol"), node.get("settings", {})
     if protocol in ("vless", "vmess"):
         peers = settings.get("vnext", [])
@@ -238,6 +280,12 @@ def _json_outbound(node, tag, xray):
     raw = _xray_settings({k: node[k] for k in
                           ("protocol", "settings", "streamSettings", "mux")
                           if k in node}, {})
+    if protocol == "hysteria":
+        native = _native_hysteria2(raw, tag, host, port, credentials["password"])
+        if native is not None:
+            return native
+    if not xray:
+        raise Unsupported("Xray JSON requires Xray")
     return {"type": "xray", "tag": tag, "server": host, "server_port": port,
             **credentials, "_xray": raw}
 
@@ -306,6 +354,29 @@ def _ss(p, tag):
             "server_port": int(port), "method": method, "password": password}
 
 
+def _hysteria2_link(p, q, tag):
+    """A hysteria2:// or hy2:// share link as a native sing-box outbound."""
+    if not p.hostname or not p.username:
+        raise Unsupported("unreadable hysteria2 link")
+    tls = {"enabled": True, "server_name": q.get("sni") or p.hostname}
+    if q.get("insecure") in ("1", "true", "yes"):
+        tls["insecure"] = True
+    o = {"type": "hysteria2", "tag": tag, "server": p.hostname,
+         "server_port": p.port or 443, "password": unquote(p.username),
+         "tls": tls}
+    if q.get("obfs") == "salamander" and q.get("obfs-password"):
+        o["obfs"] = {"type": "salamander", "password": q["obfs-password"]}
+    elif q.get("obfs") and q.get("obfs") != "none":
+        raise Unsupported(f"obfs {q['obfs']}")
+    up = _mbps(q.get("upmbps") or q.get("up"))
+    down = _mbps(q.get("downmbps") or q.get("down"))
+    if up:
+        o["up_mbps"] = up
+    if down:
+        o["down_mbps"] = down
+    return o
+
+
 def outbound(link, tag, xray=False):
     """One subscription link as one sing-box outbound.
 
@@ -321,6 +392,8 @@ def outbound(link, tag, xray=False):
             o = _vless(p, q, tag, xray)
         elif p.scheme == "ss":
             o = _ss(p, tag)
+        elif p.scheme in ("hysteria2", "hy2"):
+            o = _hysteria2_link(p, q, tag)
         else:
             raise Unsupported(f"protocol {p.scheme}")
     # 0.0.0.0 is where a provider puts a message instead of a server: "app not
@@ -907,8 +980,24 @@ def selftest():
             "hysteriaSettings": {"auth": "private-auth"}}}]}
     hy_nodes = convert(json.dumps(hysteria), xray=True)
     assert len(hy_nodes) == 1 and hy_nodes[0]["server"] == "hy.example"
+    assert hy_nodes[0]["type"] == "hysteria2"
     assert hy_nodes[0]["password"] == "private-auth"
-    assert xray_split(hy_nodes, 0x3000)[1]["outbounds"][0]["protocol"] == "hysteria"
+    assert hy_nodes[0]["tls"] == {"enabled": True, "server_name": "s.example"}
+    assert xray_split(hy_nodes, 0x3000) == (hy_nodes, None), \
+        "standard Hysteria2 stays native in sing-box without an Xray hop"
+    assert convert(json.dumps(hysteria), xray=False) == hy_nodes, \
+        "native Hysteria2 does not require Xray"
+    hy_custom = json.loads(json.dumps(hysteria))
+    hy_custom["outbounds"][0]["streamSettings"]["finalmask"] = {"udp": [{"type": "salamander"}]}
+    hy_custom_nodes = convert(json.dumps(hy_custom), xray=True)
+    assert xray_split(hy_custom_nodes, 0x3000)[1]["outbounds"][0]["protocol"] == "hysteria", \
+        "Hysteria with Xray-specific finalmask falls back to Xray"
+    hy_link = convert("hysteria2://secret-pw@hy.example:8443?sni=s.example&upmbps=180&downmbps=195#HY2")
+    assert hy_link == [{"type": "hysteria2", "tag": "sub-HY2", "server": "hy.example",
+                        "server_port": 8443, "password": "secret-pw",
+                        "up_mbps": 180, "down_mbps": 195,
+                        "tls": {"enabled": True, "server_name": "s.example"}}], hy_link
+    assert xray_split(hy_link, 0x3000) == (hy_link, None)
     for protocol in ("trojan", "shadowsocks"):
         node = {"remarks": protocol, "outbounds": [{"protocol": protocol,
             "settings": {"servers": [{"address": "other.example", "port": 443,
