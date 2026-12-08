@@ -3019,8 +3019,11 @@ def vpn_exec(argv, input_text=None, timeout=30, runner=None):
 
 
 def parse_singbox_mark(text):
-    marks = set()
+    marks, set_marks = set(), set()
     for line in str(text or "").splitlines():
+        for m in re.finditer(
+                r"\bmeta\s+mark\s+set\s+(0x[0-9a-f]+|[0-9]+)\b", line, re.I):
+            set_marks.add(int(m.group(1), 0))
         if "return" not in line:
             continue
         match = re.search(
@@ -3028,6 +3031,7 @@ def parse_singbox_mark(text):
             r"\s+(?:==\s+)?(0x[0-9a-f]+|[0-9]+)\b", line, re.I)
         if match:
             marks.add(int(match.group(1), 0))
+    marks -= set_marks
     return marks.pop() if len(marks) == 1 else 0
 
 
@@ -8038,6 +8042,11 @@ PersistentKeepalive = 25
     assert parse_singbox_mark(
         "meta mark & 0x0000ffff == 0x00002024 return") == 0x2024
     assert parse_singbox_mark("meta mark 0x2024 return\nmeta mark 0x2025 return") == 0
+    assert parse_singbox_mark(
+        "meta mark 0x00002024 ct mark set meta mark return\n"
+        "meta mark 0x00002023 ct mark set meta mark return\n"
+        "meta mark set 0x00002023 ct mark set meta mark return") == 0x2024, \
+        "sing-box 1.14 returns on both marks in prematch; the input mark is the one it sets"
     assert parse_singbox_mark("no mark here") == 0
     assert backend_state([quick_row], runtime) == {
         "kind": "wireguard", "active": True}
