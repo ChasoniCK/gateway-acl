@@ -911,7 +911,7 @@ ok "systemd" "$M_UNITOK"
 # port, which can take more than one second; poll briefly while the unit stays up.
 listening=0
 i=0
-while [ "$i" -lt 30 ]; do
+while [ "$i" -lt 50 ]; do
   i=$((i + 1))
   systemctl is-active --quiet gateway-acl || die "$M_NOSTART"
   if ss -H -tln "sport = :$PORT" | grep -q .; then

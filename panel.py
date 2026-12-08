@@ -3018,7 +3018,22 @@ def vpn_exec(argv, input_text=None, timeout=30, runner=None):
         raise VpnError("start-failed") from None
 
 
-def parse_singbox_mark(text):
+def _chain_block(text, name):
+    """Lines inside a single nftables `chain <name> { ... }` block, or empty."""
+    lines, inside, depth = [], False, 0
+    for line in str(text or "").splitlines():
+        if not inside:
+            if re.match(rf"^\s*chain\s+{re.escape(name)}\s*\{{", line):
+                inside, depth = True, line.count("{") - line.count("}")
+            continue
+        depth += line.count("{") - line.count("}")
+        if depth <= 0:
+            break
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _return_marks(text):
     marks, set_marks = set(), set()
     for line in str(text or "").splitlines():
         for m in re.finditer(
@@ -3032,6 +3047,28 @@ def parse_singbox_mark(text):
         if match:
             marks.add(int(match.group(1), 0))
     marks -= set_marks
+    return marks.pop() if len(marks) == 1 else 0
+
+
+def parse_singbox_mark(text):
+    # sing-box 1.14+ adds prematch/input chains that also touch 0x2023/0x2025;
+    # `chain output` only bypasses on the single output mark (`meta mark X return`).
+    out = _chain_block(text, "output")
+    if out:
+        mark = _return_marks(out)
+        if mark:
+            return mark
+    return _return_marks(text)
+
+
+def parse_ip_rule_mark(text):
+    """Fallback for sing-box auto_route/auto_redirect: `not from all fwmark X lookup`."""
+    marks = set()
+    for line in str(text or "").splitlines():
+        m = re.search(r"\bnot\s+from\s+all\s+fwmark\s+(0x[0-9a-f]+|[0-9]+)\s+lookup\b",
+                      line, re.I)
+        if m:
+            marks.add(int(m.group(1), 0))
     return marks.pop() if len(marks) == 1 else 0
 
 
@@ -3055,7 +3092,11 @@ def _read_mark(backend, runner=None):
     if kind == "singbox":
         result = vpn_exec(["nft", "list", "table", "inet", "sing-box"],
                           runner=runner)
-        return parse_singbox_mark(result.stdout) if not result.returncode else 0
+        mark = parse_singbox_mark(result.stdout) if not result.returncode else 0
+        if mark:
+            return mark
+        rules = vpn_exec(["ip", "-4", "rule", "show"], runner=runner)
+        return parse_ip_rule_mark(rules.stdout) if not rules.returncode else 0
     if kind in QUICK_TOOLS:
         tool = "wg" if kind == "wireguard" else "awg"
         result = vpn_exec([tool, "show", check_tunnel_id(backend.get("id")),
@@ -8047,6 +8088,19 @@ PersistentKeepalive = 25
         "meta mark 0x00002023 ct mark set meta mark return\n"
         "meta mark set 0x00002023 ct mark set meta mark return") == 0x2024, \
         "sing-box 1.14 returns on both marks in prematch; the input mark is the one it sets"
+    assert parse_singbox_mark(
+        "table inet sing-box {\n"
+        "  chain output {\n"
+        "    meta mark 0x00002024 counter return\n"
+        "    ct mark 0x00002023 counter return\n"
+        "  }\n"
+        "  chain other {\n"
+        "    meta mark set 0x00002024 return\n"
+        "  }\n"
+        "}") == 0x2024, "chain output isolates the bypass mark even if another chain sets it"
+    assert parse_ip_rule_mark(
+        "9000:\tfrom all fwmark 0x2024 goto 9002\n"
+        "32768:\tnot from all fwmark 0x2024 lookup 2022\n") == 0x2024
     assert parse_singbox_mark("no mark here") == 0
     assert backend_state([quick_row], runtime) == {
         "kind": "wireguard", "active": True}
