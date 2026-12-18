@@ -24,13 +24,16 @@ loading = 'let loadSequence = 0;\nconst load = m =>' + loading
 # Translations are fixed strings; avoid importing/running gateway code here.
 translations = {
     'serverLabel': 'Server', 'serverAuto': 'Automatic', 'serverHint': 'Pinned',
+    'serverAutoPool': 'Nodes in the automatic pool: {n}',
     'serverMissing': 'Unavailable', 'vpnBusy': 'Saving', 'vpnErrStart': 'Save failed',
 }
 setup = r'''
 let S, month=null, csrf='', saved=null, finishSave, deferredRead=null;
 const T=TRANSLATIONS;
 const options=[{id:'p:a',profile:'p',node:'a',name:'A',provider:'Test'},
-               {id:'p:b',profile:'p',node:'b',name:'B',provider:'Test'}];
+               {id:'p:b',profile:'p',node:'b',name:'B',provider:'Test'},
+               {id:'auto:c',profile:'auto',node:'c',name:'<C>',provider:'АВТО "2"'},
+               {id:'auto:c',profile:'auto',node:'c',name:'duplicate',provider:'АВТО "2"'}];
 const assigned=id=>id?{profile:'p',node:id,name:id.toUpperCase()}:null;
 const state=()=>({devices:[{ip:'192.168.1.50',server:saved}],servers:options});
 const esc=s=>String(s||'').replace(/[<&">]/g,c=>({'<':'&lt;','&':'&amp;','"':'&quot;','>':'&gt;'}[c]));
@@ -51,7 +54,14 @@ const choose=id=>{const el=box.querySelector('select');el.value=id;el.dispatchEv
 '''.replace('TRANSLATIONS', json.dumps(translations))
 tests = r'''
 (async()=>{
- S=state();draw();choose('p:a');
+ S=state();draw();
+ assert(value()===''&&box.textContent.includes('automatic pool: 3'),'automatic group count is wrong');
+ const groups=[...box.querySelectorAll('optgroup')];
+ assert(groups.length===2&&groups[1].label==='АВТО "2"','group names were not separated');
+ assert(groups[1].children.length===1&&groups[1].children[0].textContent==='<C>',
+        'choices should be escaped and duplicate targets should be omitted');
+ assert(!deviceServer({...S.devices[0],vpn:false}).includes('automatic pool'),'bypass claims to use the pool');
+ choose('p:a');
  await load();
  assert(value()==='p:a','slow save reverted the picker to Automatic');
  assert(box.querySelector('select').disabled,'picker must stay disabled while saving');
@@ -69,7 +79,7 @@ tests = r'''
  saved=assigned('b');await load();
  old.resolve();await staleRequest;
  assert(value()==='p:b','a late older response overwrote the newer state');
- result.textContent=JSON.stringify({ok:true,cases:4});
+ result.textContent=JSON.stringify({ok:true,cases:5});
 })().catch(e=>result.textContent=JSON.stringify({ok:false,error:e.message}));
 '''
 browser = os.environ.get('CHROME_BIN') or shutil.which('google-chrome') or shutil.which('chromium')
@@ -92,4 +102,4 @@ with tempfile.TemporaryDirectory(prefix='gwacl-ui-test-') as td:
     answer = json.loads(html.unescape(match.group(1)))
     if not answer.get('ok'):
         raise SystemExit('FAIL: ' + answer.get('error', 'no result'))
-    print('device server browser regression ok (4 cases)')
+    print(f'device server browser regression ok ({answer["cases"]} cases)')

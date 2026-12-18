@@ -43,6 +43,7 @@ import secrets
 import signal
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -317,6 +318,7 @@ STRINGS = {
         "youAre": "Вы",
         "serverLabel": "Сервер устройства",
         "serverAuto": "Автоматически",
+        "serverAutoPool": "Узлов в группе автовыбора: {n}",
         "serverHint": "Выбранный сервер с учётом исключений сайтов. Если он недоступен, интернет блокируется. IPv6 блокируется.",
         "serverMissing": "Сервер недоступен — трафик заблокирован",
         "serverInvalid": "Выберите доступный сервер из включённой подписки.",
@@ -442,17 +444,22 @@ STRINGS = {
         "vpnCheckingAll": "проверяю {a} из {b}",
         "vpnDelete": "удалить",
         "vpnProbeOk": "проверка пройдена",
-        "vpnProbeNodes": "проверка: отвечают {a} из {b}",
-        "vpnProbeFastest": "быстрее всего: {n} мс",
+        "vpnProbeNodes": "ответили {a} из {b} проверенных",
+        "vpnProbeSample": "из {n} включённых узлов",
+        "vpnProbeRecheck": "Запустите проверку, чтобы обновить старый замер",
+        "vpnProbeFastest": "минимальная задержка: {n} мс",
         "vpnProbeDuration": "проверка заняла {n} мс",
         "vpnProbeTime": "проверено {t}",
         "vpnProbeWhat": "Проверка ничего не переключает. Подписка собирается "
                         "в отдельный конфиг и отдаётся sing-box на разбор, "
-                        "узлы опрашиваются по TCP. WireGuard поднимается на "
+                        "для TCP-узлов измеряется соединение до сервера, "
+                        "для нативного Hysteria2 — HTTPS через сам узел. "
+                        "Эти замеры не равны по смыслу. WireGuard поднимается на "
                         "временном интерфейсе с маршрутом в 192.0.2.1 (туда "
                         "не ходит ничего настоящего) и удаляется сразу после "
                         "рукопожатия.",
         "vpnErrUnreachable": "ни один узел не ответил",
+        "vpnErrUnmeasured": "не удалось измерить задержку",
         "vpnNoTool": "На шлюзе не установлено: {tools}. Сохранённые туннели "
                      "этих типов не поднимутся. Поставит установщик: "
                      "sudo ./install.sh",
@@ -463,14 +470,17 @@ STRINGS = {
         "vpnNodesSave": "сохранить выбор",
         "vpnNodeUp": "отвечает",
         "vpnNodeDown": "молчит",
-        "vpnNodeMs": "{n} мс",
+        "vpnNodeTcpMs": "{n} мс · TCP",
+        "vpnNodeHttpsMs": "{n} мс · HTTPS через узел",
+        "vpnNodeUntested": "не измерено",
+        "vpnNodeUnsupported": "замер этого транспорта недоступен",
         "vpnNodeOrder": "как у сервиса",
         "vpnNodeLatency": "по задержке",
         "vpnNodeReachable": "сначала отвечающие",
         "vpnNodesWhat": "Снятые узлы не попадают в конфиг, поэтому группа не "
                         "сможет их выбрать. Отметки «отвечает» и «молчит» "
-                        "остались от последней проверки; узлы, до которых она "
-                        "не дошла, идут без отметки. Хотя бы один узел должен "
+                        "остались от последней проверки; отсутствие замера не "
+                        "означает, что узел недоступен. Хотя бы один узел должен "
                         "остаться.",
         "vpnConfirmDisable": "Выключить последний активный туннель? Трафик пойдёт напрямую.",
         "vpnConfirmDelete": "Удалить этот туннель и его сохранённые данные? Если он активен, подключение будет переключено.",
@@ -646,6 +656,7 @@ STRINGS = {
         "youAre": "You",
         "serverLabel": "Device server",
         "serverAuto": "Automatic",
+        "serverAutoPool": "Nodes in the automatic pool: {n}",
         "serverHint": "Selected server, subject to site exceptions. If unavailable, internet is blocked. IPv6 is blocked.",
         "serverMissing": "Server unavailable — traffic blocked",
         "serverInvalid": "Choose an available server from an enabled subscription.",
@@ -772,17 +783,22 @@ STRINGS = {
         "vpnCheckingAll": "checking {a} of {b}",
         "vpnDelete": "delete",
         "vpnProbeOk": "the check passed",
-        "vpnProbeNodes": "checked: {a} of {b} answered",
-        "vpnProbeFastest": "fastest: {n} ms",
+        "vpnProbeNodes": "{a} of {b} tested nodes answered",
+        "vpnProbeSample": "of {n} enabled nodes",
+        "vpnProbeRecheck": "Run the check to update this old measurement",
+        "vpnProbeFastest": "lowest latency: {n} ms",
         "vpnProbeDuration": "check took {n} ms",
         "vpnProbeTime": "checked {t}",
         "vpnProbeWhat": "A check switches nothing. The subscription is built "
                         "into a config of its own and handed to sing-box to "
-                        "read, then its nodes are knocked on over TCP. A "
+                        "read, then a TCP endpoint connection or an HTTPS "
+                        "request through a native Hysteria2 node is timed. "
+                        "These measurements are not equivalent. A "
                         "WireGuard profile comes up on a temporary interface "
                         "routed to 192.0.2.1, where nothing real is ever sent, "
                         "and is deleted right after the handshake.",
         "vpnErrUnreachable": "no node answered",
+        "vpnErrUnmeasured": "latency could not be measured",
         "vpnNoTool": "Not installed on the gateway: {tools}. Saved tunnels of "
                      "those kinds will not come up. The installer adds them: "
                      "sudo ./install.sh",
@@ -794,14 +810,17 @@ STRINGS = {
         "vpnNodesSave": "save the selection",
         "vpnNodeUp": "answers",
         "vpnNodeDown": "silent",
-        "vpnNodeMs": "{n} ms",
+        "vpnNodeTcpMs": "{n} ms · TCP",
+        "vpnNodeHttpsMs": "{n} ms · HTTPS through node",
+        "vpnNodeUntested": "not measured",
+        "vpnNodeUnsupported": "measurement unavailable for this transport",
         "vpnNodeOrder": "provider order",
         "vpnNodeLatency": "by latency",
         "vpnNodeReachable": "reachable first",
         "vpnNodesWhat": "A node turned off here never reaches the config, so "
                         "the group cannot pick it. \"answers\" and \"silent\" "
-                        "come from the last check; nodes it did not reach have "
-                        "no mark. At least one node has to stay.",
+                        "come from the last check; no measurement does not "
+                        "mean that the node is unavailable. At least one node has to stay.",
         "vpnConfirmDisable": "Disable the last active tunnel? Traffic will go direct.",
         "vpnConfirmDelete": "Delete this tunnel and its saved data? If it is active, the connection will switch.",
         "vpnAuto": "auto-refresh, h",
@@ -2253,7 +2272,7 @@ VPN_COMMANDS = {"sing-box", "xray", "systemctl", "wg", "awg", "wg-quick",
                 "modinfo"}
 # A probe never becomes a tunnel's committed state, so it has codes of its own:
 # "ok" is not an error and "unreachable" is not a reason to close transit.
-SAFE_PROBE_CODES = SAFE_VPN_ERRORS | {"ok", "unreachable"}
+SAFE_PROBE_CODES = SAFE_VPN_ERRORS | {"ok", "unreachable", "unmeasured"}
 
 # How long something just started is given to appear. `systemctl restart`
 # returns as soon as the process is running, and sing-box then needs a moment
@@ -2272,11 +2291,14 @@ BACKEND_STEP = 0.5
 # sample: a provider whose first two dozen nodes all refuse is not a provider
 # that works.
 PROBE_TIMEOUT = 4
+PROBE_URL = "https://www.gstatic.com/generate_204"
+PROBE_UNMEASURED = object()
 PROBE_NODES = 24
+PROBE_HTTPS_NODES = 4
 PROBE_WORKERS = 12
 PROBE_WAIT = 8
-# Linux's number, for a Python that does not name it. Anywhere else the
-# setsockopt fails and is ignored, which is right: there is no mark to set.
+# Linux's number, for a Python that does not name it. A required mark
+# failing to apply invalidates the probe instead of misrouting it.
 SO_MARK = getattr(socket, "SO_MARK", 36)
 # The scratch interface a WireGuard probe builds and tears down. Thirteen
 # characters like a tunnel id, but not one: `check_tunnel_id` rejects it, so it
@@ -2347,7 +2369,7 @@ def _tunnel_row(row):
              # answered. Never a reason to change the ruleset: a profile
              # nobody enabled is allowed to be unreachable.
              "probe": probe, "reach": reach}
-    for key in ("probe_at", "probe_ms"):
+    for key in ("probe_at", "probe_ms", "probe_tested"):
         try:
             value = max(0, int(row.get(key) or 0))
         except (TypeError, ValueError):
@@ -2584,12 +2606,13 @@ def _probe_subject(row):
 def _forget_probe(row):
     """Drop a reading that measured a set of nodes this profile no longer is.
 
-    All four fields together, because a summary without its timestamp, or a
+    All probe fields together, because a summary without its timestamp, or a
     timestamp without its summary, is a line the page has to guess at.
     """
     row["probe"], row["reach"] = "", 0
     row.pop("probe_at", None)
     row.pop("probe_ms", None)
+    row.pop("probe_tested", None)
 
 
 def _skip_list(value):
@@ -2709,11 +2732,17 @@ def sub_nodes(tid, secret):
         label = singbox_sub.label_of(out["tag"], prefix)
         server = str(out.get("server") or "")
         named = server and label.rsplit(" ", 1)[0] != server and label != server
+        method = probe_method(out)
+        # Older releases wrote TCP statuses for every node, including UDP-only
+        # nodes. Those results are not a Hysteria or Xray transport check.
+        has_reading = label in up and (method == "tcp" or
+                      (method == "https" and secret.get("transport_probe") is True))
         nodes.append({"id": node_id(label), "name": label if named else f"#{n}",
                       "on": label not in skip,
-                      "up": bool(up[label]) if label in up else None,
+                      "method": method,
+                      "up": bool(up[label]) if has_reading else None,
                       "ms": (max(1, int(latency[label]))
-                             if label in latency and bool(up.get(label))
+                             if has_reading and label in latency and bool(up[label])
                              and isinstance(latency[label], (int, float))
                              and latency[label] > 0 else None)})
     return nodes
@@ -4156,7 +4185,7 @@ def quick_address(text):
 
 
 def probe_tcp(host, port, timeout=None):
-    """TCP connect time in milliseconds, or None. Reachability, not a handshake.
+    """TCP connect time, None on timeout/refusal, or an unmeasured result.
 
     Marked like the WireGuard probe, and for the same reason. A sing-box with
     auto_redirect takes every unmarked connect this host makes and accepts it
@@ -4166,16 +4195,23 @@ def probe_tcp(host, port, timeout=None):
     """
     timeout = PROBE_TIMEOUT if timeout is None else timeout
     mark = int(CFG.get("vpn_mark") or 0)
-    started = time.monotonic()
     try:
-        for family, kind, proto, _, addr in socket.getaddrinfo(
-                str(host), int(port), type=socket.SOCK_STREAM):
+        addresses = socket.getaddrinfo(str(host), int(port), type=socket.SOCK_STREAM)
+        deadline = time.monotonic() + timeout
+        for family, kind, proto, _, addr in addresses:
             with contextlib.suppress(OSError), \
                     socket.socket(family, kind, proto) as s:
                 if mark:
-                    with contextlib.suppress(OSError):
+                    try:
                         s.setsockopt(socket.SOL_SOCKET, SO_MARK, mark)
-                s.settimeout(timeout)
+                    except OSError:
+                        # The live TUN may answer a misrouted connect itself.
+                        # No result is more honest than a false 1 ms.
+                        return PROBE_UNMEASURED
+                started = time.monotonic()
+                if started >= deadline:
+                    break
+                s.settimeout(deadline - started)
                 s.connect(addr)
                 return max(1, round((time.monotonic() - started) * 1000))
     except (OSError, ValueError, TypeError, OverflowError):
@@ -4183,47 +4219,96 @@ def probe_tcp(host, port, timeout=None):
     return None
 
 
-def probe_nodes(outs, prober=None):
+def probe_method(out):
+    if out.get("type") == "hysteria2":
+        return "https"
+    xray = out.get("_xray") or {}
+    if xray.get("protocol") == "hysteria" or (xray.get("streamSettings") or {}).get(
+            "network") in ("quic", "kcp", "mkcp", "hysteria"):
+        return "unsupported"
+    return "tcp"
+
+
+def probe_hysteria(out, runner=None):
+    """One bounded HTTPS request through native Hysteria2, with no live config."""
+    own = dict(out, tag="probe")
+    mark = int(CFG.get("vpn_mark") or 0)
+    if mark:
+        own["routing_mark"] = mark
+    config = {
+        "log": {"disabled": True},
+        "dns": {"servers": [{"type": "local", "tag": "system"}], "final": "system"},
+        "outbounds": [own],
+        "route": {"final": "probe", "default_domain_resolver": {"server": "system"}},
+    }
+    try:
+        # A local client only: no inbounds, TUN interface, cache, or API.
+        with tempfile.TemporaryDirectory(prefix="gwacl-https-") as directory:
+            path = os.path.join(directory, "probe.json")
+            write_private_text(path, json.dumps(config, ensure_ascii=False))
+            started = time.monotonic()
+            result = vpn_exec(["sing-box", "tools", "fetch", "-c", path,
+                               "--outbound", "probe", PROBE_URL],
+                              timeout=PROBE_TIMEOUT, runner=runner)
+            if not result.returncode:
+                # The fixed HTTPS endpoint normally answers 204 (no body).
+                return (max(1, round((time.monotonic() - started) * 1000))
+                        if not result.stdout else None)
+            # An older sing-box without the command cannot measure this node.
+            if re.search(r"unknown (command|flag)", str(result.stderr or ""), re.I):
+                return PROBE_UNMEASURED
+            return None
+    except VpnError as e:
+        return PROBE_UNMEASURED if str(e) == "tool-missing" else None
+    except OSError:
+        return PROBE_UNMEASURED
+
+
+def probe_nodes(outs, prober=None, quic_prober=None):
     """How many of a subscription's servers answer, out of how many were asked.
 
-    Distinct address and port only: providers hand out the same host under a
-    dozen names, and knocking on it a dozen times measures nothing new.
+    Deduplicate TCP by endpoint, Hysteria2 by connection settings. Two Hysteria
+    nodes may share a port but use different credentials; one need not work
+    just because the other does. Cap the number of actual attempts.
 
     All at once, because they are all waiting on the same thing. A list where
     every node is dead costs one timeout in total rather than two dozen of them,
     and nobody watches a button for a minute and a half.
     """
     prober = prober or probe_tcp
-    seen, targets = {}, []
+    seen, targets, by_tag_target = {}, {}, {}
+    https_count = 0
     for out in outs:
-        target = (out.get("server"), out.get("server_port"))
-        if not all(target):
+        host, port = out.get("server"), out.get("server_port")
+        kind = probe_method(out)
+        if not host or not port or kind == "unsupported" or (kind == "https" and not quic_prober):
             continue
-        if target not in seen and len(targets) < PROBE_NODES:
-            seen[target] = None
-            targets.append(target)
+        target = ("tcp", host, port) if kind == "tcp" else ("https", server_fingerprint(out))
+        if (target not in targets and len(targets) < PROBE_NODES
+                and (kind == "tcp" or https_count < PROBE_HTTPS_NODES)):
+            targets[target] = out
+            https_count += kind == "https"
+        if target in targets:
+            by_tag_target[out["tag"]] = target
     if not targets:
         return 0, 0, {}, {}
+    def measure(entry):
+        target, out = entry
+        return prober(*target[1:]) if target[0] == "tcp" else quic_prober(out)
     with futures.ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
-        answers = list(pool.map(lambda t: prober(*t), targets))
-    readings = []
-    for answer in answers:
+        answers = list(pool.map(measure, targets.items()))
+    for target, answer in zip(targets, answers):
+        if answer is PROBE_UNMEASURED:
+            continue
         ok = bool(answer)
         ms = int(answer) if ok and not isinstance(answer, bool) \
             and isinstance(answer, (int, float)) and answer > 0 else None
-        readings.append((ok, ms))
-    seen.update(zip(targets, readings))
-    # Back to the nodes: several of them share one address, and the one
-    # connection made for it is the answer for all of them. A node past the cap
-    # has no entry rather than a made-up one.
-    by_tag = {out["tag"]: seen[(out["server"], out["server_port"])][0]
-              for out in outs
-              if (out.get("server"), out.get("server_port")) in seen}
-    ms_by_tag = {out["tag"]: seen[(out["server"], out["server_port"])][1]
-                 for out in outs
-                 if (out.get("server"), out.get("server_port")) in seen
-                 and seen[(out["server"], out["server_port"])][1] is not None}
-    return sum(ok for ok, _ in readings), len(targets), by_tag, ms_by_tag
+        seen[target] = (ok, ms)
+    # A node past the cap or a locally unmeasurable one has no entry.
+    by_tag = {tag: seen[key][0] for tag, key in by_tag_target.items() if key in seen}
+    ms_by_tag = {tag: seen[key][1] for tag, key in by_tag_target.items()
+                 if key in seen and seen[key][1] is not None}
+    return sum(ok for ok, _ in seen.values()), len(seen), by_tag, ms_by_tag
 
 
 def _probe_subscription(row, runner=None, prober=None):
@@ -4254,15 +4339,19 @@ def _probe_subscription(row, runner=None, prober=None):
     # for a subscription where all sixty work.
     chosen = {out["tag"] for out in picked}
     _, _, by_tag, ms_by_tag = probe_nodes(
-        picked + [out for out in outs if out["tag"] not in chosen], prober)
+        picked + [out for out in outs if out["tag"] not in chosen], prober,
+        lambda out: probe_hysteria(out, runner))
+    tested = sum(1 for tag in chosen if tag in by_tag)
     reach = sum(1 for tag in chosen if by_tag.get(tag))
     prefix = sub_prefix(tid)
     up = {singbox_sub.label_of(tag, prefix): ok for tag, ok in by_tag.items()}
     latency = {singbox_sub.label_of(tag, prefix): ms
                for tag, ms in ms_by_tag.items()}
-    fastest = min((ms for tag, ms in ms_by_tag.items() if tag in chosen),
-                  default=0)
-    return ("ok" if reach else "unreachable"), reach, len(picked), up, latency, fastest
+    timed = [out for out in picked if out["tag"] in ms_by_tag]
+    fastest = (min(ms_by_tag[out["tag"]] for out in timed)
+               if len({probe_method(out) for out in timed}) == 1 else 0)
+    status = "ok" if reach else ("unreachable" if tested else "unmeasured")
+    return status, reach, len(picked), up, latency, fastest, tested
 
 
 def _probe_link(kind, stripped, address, runner=None, sender=None):
@@ -4400,7 +4489,8 @@ def _remember_probe(tid, up, latency=None):
         kept = {label: bool(ok) for label, ok in up.items() if label in offered}
         ms = {label: max(1, int(value)) for label, value in (latency or {}).items()
               if label in offered and isinstance(value, (int, float)) and value > 0}
-        write_private(tunnel_path(tid, ".json"), dict(secret, up=kept, ms=ms))
+        write_private(tunnel_path(tid, ".json"),
+                      dict(secret, up=kept, ms=ms, transport_probe=True))
 
 
 def vpn_nodes(tid, ids, runner=None, applier=None):
@@ -4481,7 +4571,7 @@ def vpn_check(tid, runner=None, prober=None, sender=None):
         # waiting, and a summary written after that would describe a
         # subscription that is no longer this one.
         before = _probe_subject(target)
-    reach = nodes = probe_ms = 0
+    reach = nodes = probe_ms = probe_tested = 0
     up = None
     latency = None
     try:
@@ -4490,7 +4580,7 @@ def vpn_check(tid, runner=None, prober=None, sender=None):
             # one scratch interface would otherwise be charged the wait.
             started = time.monotonic()
             if target["kind"] == "subscription":
-                probe, reach, nodes, up, latency, probe_ms = _probe_subscription(
+                probe, reach, nodes, up, latency, probe_ms, probe_tested = _probe_subscription(
                     target, runner, prober)
             else:
                 probe = _probe_quick(target, runner, sender)
@@ -4513,6 +4603,7 @@ def vpn_check(tid, runner=None, prober=None, sender=None):
         row["probe"], row["reach"] = probe, reach
         row["probe_at"] = int(time.time())
         row["probe_ms"] = probe_ms
+        row["probe_tested"] = probe_tested
         if nodes:
             row["nodes"] = nodes
         if up is not None:
@@ -6215,15 +6306,28 @@ const deviceServer = x => {
   const selected = pending ? pendingServers.get(x.ip)
     : x.server ? x.server.profile + ':' + x.server.node : '';
   const missing = selected && !options.some(o => o.id === selected);
+  const groups = new Map(), shown = new Set();
+  for (const o of options) {
+    if (shown.has(o.id)) continue;
+    shown.add(o.id);
+    if (!groups.has(o.profile)) groups.set(o.profile, {name:o.provider, choices:[]});
+    groups.get(o.profile).choices.push(o);
+  }
+  const choices = [...groups.values()].map(({name, choices}) =>
+    `<optgroup label="${esc(name)}">`
+    + choices.map(o => `<option value="${esc(o.id)}"${o.id === selected ? ' selected' : ''}>${esc(o.name)}</option>`).join('')
+    + '</optgroup>').join('');
   return `<label title="${esc(T.serverHint)}">${T.serverLabel} `
     + `<select class=field aria-label="${esc(T.serverLabel)}"${pending ? ' disabled aria-busy="true"' : ''} `
     + `onchange="changeDeviceServer('${esc(x.ip)}',this.value)">`
     + `<option value="">${T.serverAuto}</option>`
     + (missing ? `<option value="${esc(selected)}" selected disabled>${esc(x.server && x.server.name || T.serverLabel)} — ${T.serverMissing}</option>` : '')
-    + options.map(o => `<option value="${esc(o.id)}"${o.id === selected ? ' selected' : ''}>${esc(o.provider + ' · ' + o.name)}</option>`).join('')
+    + choices
     + `</select></label>`
     + (pending ? `<span class=sec role=status>${T.vpnBusy}</span>`
-      : x.server ? `<span class=sec>${T.serverHint}</span>` : '');
+      : x.server ? `<span class=sec>${T.serverHint}</span>`
+      : x.vpn !== false && shown.size
+        ? `<span class=sec>${T.serverAutoPool.replace('{n}', shown.size)}</span>` : '');
 };
 
 const devDetail = x => `<div class=ddet>`
@@ -6322,7 +6426,7 @@ const VPN_ERRORS = {'legacy/no-cache':T.vpnErrLegacy,
   stopped:T.vpnErrStopped, 'start-failed':T.vpnErrStart,
   'validation-failed':T.vpnErrValidation, 'rollback-failed':T.vpnErrRollback,
   conflict:T.vpnErrConflict, 'invalid-state':T.vpnErrInvalid,
-  unreachable:T.vpnErrUnreachable};
+  unreachable:T.vpnErrUnreachable, unmeasured:T.vpnErrUnmeasured};
 const vpnError = code => VPN_ERRORS[code] || T.vpnErrInvalid;
 const vpnNode = (tag, cls, text) => {
   const el = document.createElement(tag);
@@ -6404,8 +6508,11 @@ const nodeList = p => {
       };
       line.append(box2, vpnNode('span', 'sp', n.name));
       if (n.up === true) line.append(vpnNode('span', 'good sec', n.ms
-        ? T.vpnNodeMs.replace('{n}', n.ms) : T.vpnNodeUp));
+        ? (n.method === 'https' ? T.vpnNodeHttpsMs : T.vpnNodeTcpMs).replace('{n}', n.ms)
+        : T.vpnNodeUp));
       else if (n.up === false) line.append(vpnNode('span', 'bad sec', T.vpnNodeDown));
+      else if (n.method === 'unsupported') line.append(vpnNode('span', 'sec', T.vpnNodeUnsupported));
+      else if (p.probe_at) line.append(vpnNode('span', 'sec', T.vpnNodeUntested));
       list.append(line);
     });
   };
@@ -6493,22 +6600,27 @@ const renderVpn = () => {
     if (p.error) meta.append(vpnNode('div', 'bad sec', vpnError(p.error)));
     // Проверка — отдельная строка от ошибки: профиль может быть выключен и
     // исправен, и наоборот — включён, но с узлами, которые молчат.
-    if (p.probe === 'ok') {
-      const checked = p.kind === 'subscription'
-        ? T.vpnProbeNodes.replace('{a}', p.reach).replace('{b}', p.nodes)
-        : T.vpnProbeOk;
-      const bits = [checked];
+    if (p.kind === 'subscription' && !p.probe_tested
+        && (p.probe === 'ok' || p.probe === 'unreachable')) {
+      meta.append(vpnNode('div', 'sec', T.vpnProbeRecheck));
+    }
+    else if (p.probe === 'ok' || (p.kind === 'subscription' && p.probe === 'unreachable')) {
+      const bits = [p.kind === 'subscription'
+        ? T.vpnProbeNodes.replace('{a}', p.reach).replace('{b}', p.probe_tested)
+        : T.vpnProbeOk];
+      if (p.kind === 'subscription' && p.probe_tested < p.nodes)
+        bits.push(T.vpnProbeSample.replace('{n}', p.nodes));
       if (p.probe_ms) bits.push((p.kind === 'subscription'
         ? T.vpnProbeFastest : T.vpnProbeDuration).replace('{n}', p.probe_ms));
       if (p.probe_at) bits.push(T.vpnProbeTime.replace('{t}',
         ago(Math.max(0, Date.now()/1000-p.probe_at))));
-      meta.append(vpnNode('div', 'good sec', bits.join(' · ')));
+      meta.append(vpnNode('div', p.probe === 'ok' ? 'good sec' : 'bad sec', bits.join(' · ')));
     }
     else if (p.probe) {
       const bits = [vpnError(p.probe)];
       if (p.probe_at) bits.push(T.vpnProbeTime.replace('{t}',
         ago(Math.max(0, Date.now()/1000-p.probe_at))));
-      meta.append(vpnNode('div', 'bad sec', bits.join(' · ')));
+      meta.append(vpnNode('div', p.probe === 'unmeasured' ? 'sec' : 'bad sec', bits.join(' · ')));
     }
     row.append(meta);
     const acts = vpnNode('div', 'vpnacts');
@@ -8936,6 +9048,49 @@ PersistentKeepalive = 25
         "a long subscription must not turn one button into a long wait"
     assert len(by_tag) == PROBE_NODES, \
         "a node past the cap gets no reading rather than a made-up one"
+    quic = dict(shared[0], type="hysteria2", tag="quic", password="fixture")
+    mixed = [shared[0], quic, dict(quic, tag="same-quic"),
+             dict(quic, tag="other-quic", password="other-fixture"),
+             dict(shared[0], tag="xray-quic", type="xray",
+                  _xray={"protocol": "hysteria"})]
+    reach, tested, results, times = probe_nodes(
+        mixed, lambda *a: 9, lambda out: 61 if out["password"] == "fixture" else None)
+    assert (reach, tested, results, times) == (2, 3,
+        {"one": True, "quic": True, "same-quic": True, "other-quic": False},
+        {"one": 9, "quic": 61, "same-quic": 61})
+    assert probe_nodes(mixed, lambda *a: PROBE_UNMEASURED,
+                       lambda out: PROBE_UNMEASURED) == (0, 0, {}, {})
+    assert probe_nodes([dict(quic, tag=str(i), server_port=i+1)
+                        for i in range(PROBE_NODES)], lambda *a: None,
+                       lambda out: 10)[:2] == (PROBE_HTTPS_NODES, PROBE_HTTPS_NODES)
+    old_quic = {"body": "hysteria2://fixture@hy.example:8443#QUIC",
+                "up": {"QUIC": False}, "ms": {"QUIC": 1}}
+    shown = sub_nodes("t000000000001", old_quic)[0]
+    assert (shown["method"], shown["up"], shown["ms"]) == ("https", None, None)
+    new_quic = dict(old_quic, transport_probe=True, up={"QUIC": True}, ms={"QUIC": 61})
+    shown = sub_nodes("t000000000001", new_quic)[0]
+    assert (shown["method"], shown["up"], shown["ms"]) == ("https", True, 61)
+    checked_files = []
+    def fake_fetch(argv, **kwargs):
+        assert argv[:4] == ["sing-box", "tools", "fetch", "-c"]
+        assert argv[5:] == ["--outbound", "probe", PROBE_URL]
+        assert kwargs["timeout"] == PROBE_TIMEOUT and kwargs["shell"] is False
+        path = argv[4]
+        checked_files.append(path)
+        with open(path) as test_config:
+            doc = json.load(test_config)
+        assert "inbounds" not in doc and "experimental" not in doc
+        assert doc["outbounds"][0]["routing_mark"] == 0x2024
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    with contextlib.ExitStack() as stack:
+        old_mark = CFG.get("vpn_mark")
+        stack.callback(CFG.__setitem__, "vpn_mark", old_mark)
+        CFG["vpn_mark"] = 0x2024
+        assert probe_hysteria(quic, fake_fetch) >= 1
+        assert len(checked_files) == 1 and not os.path.exists(checked_files[0])
+        assert probe_hysteria(quic, lambda argv, **_: subprocess.CompletedProcess(
+            argv, 1, "", 'unknown command "fetch"')) is PROBE_UNMEASURED
     # A knock the live tunnel would answer itself. sing-box's auto_redirect
     # takes every unmarked connect the host makes, so without the mark every
     # node read 1 ms and every dead one answered.
@@ -8970,6 +9125,14 @@ PersistentKeepalive = 25
         CFG["vpn_mark"] = 0
         assert probe_tcp("127.0.0.1", 9) and not knocks, \
             "no tunnel on this host, nothing to step past"
+        class NoMark(Knock):
+            def setsockopt(self, *args):
+                raise OSError("no permission")
+            def connect(self, addr):
+                raise AssertionError("an unmarked connect would give false latency")
+        CFG["vpn_mark"] = 0x2024
+        socket.socket = NoMark
+        assert probe_tcp("127.0.0.1", 9) is PROBE_UNMEASURED
     finally:
         socket.socket, CFG["vpn_mark"] = real_socket, old_mark
 
@@ -9015,6 +9178,7 @@ PersistentKeepalive = 25
             assert checked["nodes"] == 2 and not checked["enabled"], \
                 "a check must not enable anything"
             assert checked["probe_ms"] == 41 and checked["probe_at"]
+            assert checked["probe_tested"] == 2
             node_readings = {n["name"]: n["ms"]
                              for n in vpn_node_list(sub["id"])}
             assert node_readings == {"A": 41, "B": None}, node_readings
@@ -9223,7 +9387,9 @@ PersistentKeepalive = 25
                             "## managed tunnels", "## files", "## commands"):
                 assert heading in report, heading
             assert "[REDACTED" in report and len(report) <= DIAG_REPORT_MAX
-            assert XRAY_UNIT in report and XRAY_CONFIG in report, \
+            # On macOS a generated temp path can itself look like base64.
+            # Its redacted form must be present without loosening redaction.
+            assert XRAY_UNIT in report and _redact_diagnostics(XRAY_CONFIG) in report, \
                 "Xray is half the tunnel: its unit, journal and file are in"
 
             # A named secret goes, however the line around it is punctuated.

@@ -52,8 +52,9 @@ device ──► this Linux host ──► uplink or tunnel (sing-box / WireGuar
   of the tunnel is a device every site still places at the exit node. See
   [docs/singbox.md](docs/singbox.md).
 - **Pin a device to one server.** Expand its row and choose a server from an
-  enabled subscription under **Device server**. Other devices keep the common
-  automatic choice. If the selected server disappears, is disabled or cannot
+  enabled subscription under **Device server**. Choices are grouped by
+  subscription. **Automatic** shows the size of the shared pool, not which
+  server a particular connection actually used. If a pinned server disappears, is disabled or cannot
   connect, this device has no internet; it never switches to another server or
   direct access. Explicitly configured site exceptions take precedence over
   the pinned server. Its MAC must be known; IPv6 transit is blocked for pinned
@@ -260,13 +261,13 @@ new nodes start enabled. Only nodes the provider has stopped listing are pruned.
 There is no such thing as an empty subscription: at least one node has to stay. To use
 none of it, disable or delete the profile.
 
-A **check** button sits on every profile and switches nothing. It answers
-"would this one work" while the current tunnel keeps running. A subscription is
-built into a configuration of its own, handed to `sing-box check` to read, and
-its nodes (up to 24 distinct addresses, all at once) are knocked on over TCP.
-The list then says "checked: 21 of 24 answered", the TCP connect time for each
-answering node and when that reading was taken. This is not ICMP ping and does
-not prove a proxy handshake; it is the time needed to reach the server's port.
+A **check** button sits on every profile and switches nothing. After reading
+an isolated configuration with `sing-box check`, it makes at most 24 probes
+(up to four through native Hysteria2). TCP timings measure only the
+connection to the server's port; Hysteria2 timings include a small HTTPS
+request through the node. Neither is a throughput test. Untested nodes are
+not counted as unreachable, and the panel shows how many enabled nodes were
+actually measured. The list identifies each measurement method.
 *Check all* runs the same check over every saved profile in order. A WireGuard or AmneziaWG
 profile is brought up on a scratch interface carrying a single route to
 `192.0.2.1`, an address from the block reserved for documentation, where nothing
